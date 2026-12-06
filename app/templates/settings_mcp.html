@@ -12,6 +12,66 @@
     Connecte un assistant compatible MCP à ton compte Mi Coach. L’autorisation OAuth protège ton compte et les changements passent toujours par un aperçu puis une confirmation.
   </p>
 
+  <div class="card card-pad" style="margin-top: 20px;">
+    <h2 class="section-title">Connecte ton assistant</h2>
+    <p style="font-size: 14px; color: var(--ink-muted); margin: 10px 0; line-height: 1.5;">Choisis ton assistant, puis suis les étapes. La connexion utilise ton compte Mi Coach, pas une IA intégrée à l’application.</p>
+    <label for="mcp-url" class="field-label">URL du serveur MCP</label>
+    <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px;">
+      <input id="mcp-url" class="input" readonly value="{{ request.base_url }}mcp" style="flex: 1 1 220px; min-width: 0;" onclick="this.select()" />
+      <button class="btn btn-ghost" type="button" id="copy-mcp-url">Copier l’URL</button>
+    </div>
+    <p id="copy-mcp-status" role="status" style="font-size: 12px; color: var(--ink-muted); margin-top: 6px;">Utilise cette adresse complète, avec /mcp à la fin.</p>
+
+    <details style="margin-top: 18px; border-top: 1px solid var(--border, #e5e7eb); padding-top: 14px;">
+      <summary style="cursor: pointer; font-weight: 700;">Guide Claude</summary>
+      <ol style="padding-left: 20px; margin: 12px 0; line-height: 1.6; font-size: 14px;">
+        <li>Ouvre Claude, puis <strong>Personnaliser → Connecteurs</strong> (Customize → Connectors).</li>
+        <li>Clique sur <strong>Ajouter → Ajouter un connecteur personnalisé</strong>. Si proposé, choisis <strong>Custom → Web</strong>.</li>
+        <li>Colle l’URL ci-dessus et donne le nom <strong>Mi Coach</strong>.</li>
+        <li>Choisis la connexion <strong>OAuth</strong>, puis l’enregistrement automatique si Claude le demande. Ne renseigne pas de token manuel.</li>
+        <li>Connecte-toi à Mi Coach dans la fenêtre qui s’ouvre, vérifie les permissions et autorise la connexion.</li>
+        <li>Dans une conversation Claude, active Mi Coach depuis le bouton <strong>+</strong>, puis essaie le message de test ci-dessous.</li>
+      </ol>
+      <p style="font-size: 13px; color: var(--ink-muted); line-height: 1.5;">Sur un compte Team ou Enterprise, un administrateur peut devoir ajouter le connecteur. Les noms des menus peuvent varier.</p>
+      <a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp" target="_blank" rel="noopener noreferrer" style="font-size: 13px;">Aide officielle Claude ↗</a>
+    </details>
+
+    <details style="margin-top: 16px; border-top: 1px solid var(--border, #e5e7eb); padding-top: 14px;">
+      <summary style="cursor: pointer; font-weight: 700;">Guide ChatGPT</summary>
+      <p style="font-size: 13px; color: var(--ink-muted); margin-top: 10px; line-height: 1.5;">La création d’un connecteur personnalisé dépend de ton abonnement et des droits de ton espace. Elle se fait sur ChatGPT web. Les actions disponibles peuvent être limitées à la lecture.</p>
+      <ol style="padding-left: 20px; margin: 12px 0; line-height: 1.6; font-size: 14px;">
+        <li>Sur ChatGPT web, ouvre <strong>Plugins</strong>, puis <strong>+ → Add custom MCP server</strong>. Selon l’interface, cherche aussi <strong>Paramètres → Apps → Créer</strong>.</li>
+        <li>Donne le nom <strong>Mi Coach</strong> et colle l’URL ci-dessus dans le champ de connexion du serveur MCP.</li>
+        <li>Choisis <strong>OAuth</strong> pour l’authentification, puis crée le connecteur et suis les étapes de connexion Mi Coach.</li>
+        <li>Vérifie les permissions et autorise l’accès. Si nécessaire, termine la découverte des outils.</li>
+        <li>Ouvre une nouvelle conversation et sélectionne Mi Coach dans les outils ou avec <strong>@</strong>. Essaie ensuite le message de test ci-dessous.</li>
+      </ol>
+      <p style="font-size: 13px; color: var(--ink-muted); line-height: 1.5;">Si tu ne vois pas l’option, vérifie ton abonnement ou contacte l’administrateur de ton espace. La connexion et les modifications ne sont pas garanties sur tous les comptes.</p>
+      <a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt" target="_blank" rel="noopener noreferrer" style="font-size: 13px;">Aide officielle ChatGPT ↗</a>
+    </details>
+
+    <div style="margin-top: 16px; padding: 12px; border-radius: 10px; background: rgba(14,14,14,.04);">
+      <strong style="font-size: 14px;">Teste ta connexion</strong>
+      <p style="font-size: 14px; margin-top: 6px; line-height: 1.5;">« Utilise Mi Coach pour résumer mon profil et mes prochaines séances. »</p>
+      <p style="font-size: 13px; color: var(--ink-muted); margin-top: 8px; line-height: 1.5;">Si la connexion échoue, vérifie l’URL et reconnecte-toi. Une adresse de test protégée par Vercel peut être inaccessible à l’assistant. Ne partage jamais ton mot de passe ni ton token dans la conversation.</p>
+    </div>
+  </div>
+  <script>
+    document.getElementById('mcp-url').value = window.location.origin + '/mcp';
+    document.getElementById('copy-mcp-url').addEventListener('click', async function () {
+      const input = document.getElementById('mcp-url');
+      const status = document.getElementById('copy-mcp-status');
+      try {
+        await navigator.clipboard.writeText(input.value);
+        status.textContent = 'URL copiée.';
+      } catch (error) {
+        input.focus();
+        input.select();
+        status.textContent = 'URL sélectionnée. Copie-la avec ton clavier.';
+      }
+    });
+  </script>
+
   {% if request.query_params.get('error') == 'limit' %}
   <div style="margin-top: 16px; padding: 12px 14px; border-radius: 14px; background: rgba(239,68,68,0.1); border: 1px solid rgba(239,68,68,0.3); color: #b91c1c; font-size: 13px;">
     Tu as atteint la limite de 10 connexions actives.
