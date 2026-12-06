@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import Session as DBSession
 from sqlmodel import select
 
@@ -36,16 +38,16 @@ def _ensure_user(
             db.commit()
             print(f"[seed] Role normalise={email}")
         return False
-    db.add(
-        User(
-            email=email,
-            name=name,
-            password_hash=hash_password(password),
-            role=role,
-        )
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    statement = (
+        insert(User)
+        .values(email=email, name=name, password_hash=hash_password(password), role=role)
+        .on_conflict_do_nothing(index_elements=[User.email])
+        .returning(User.id)
     )
+    created = db.execute(statement).scalar_one_or_none() is not None
     db.commit()
-    return True
+    return created
 
 
 def seed_users() -> None:
