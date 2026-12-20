@@ -33,6 +33,7 @@ from app.models import (
     TrainingPlanState,
     User,
 )
+from app.services import garmin_data
 from app.services.mcp_session_changes import (
     SessionChangeError,
     apply_change_plan,
@@ -51,9 +52,18 @@ router = APIRouter()
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
 MCP_SERVER_NAME = "Mi Coach"
-MCP_SERVER_VERSION = "0.4.0"
-MCP_SCOPES = {"profile:read", "plan:read", "activity:read", "plan:write"}
-MCP_READ_SCOPES = {"profile:read", "plan:read", "activity:read"}
+MCP_SERVER_VERSION = "0.5.0"
+MCP_SCOPES = {"profile:read", "plan:read", "activity:read", "garmin:read", "plan:write"}
+MCP_READ_SCOPES = {"profile:read", "plan:read", "activity:read", "garmin:read"}
+GARMIN_TOOLS = {
+    "garmin_list_activities",
+    "garmin_get_activity",
+    "garmin_get_sleep",
+    "garmin_get_daily_health",
+    "garmin_get_trends",
+    "garmin_get_profile_and_performance",
+    "garmin_call",
+}
 _MAX_TOKENS_PER_USER = 10
 _MAX_SESSIONS = 200
 _AUTH_CODE_TTL = timedelta(minutes=5)
@@ -268,6 +278,7 @@ def _session_payload(session: TrainingSession, include_steps: bool) -> dict[str,
         "actual_duration_sec": session.actual_duration_sec,
         "actual_distance_m": session.actual_distance_m,
         "garmin_workout_id": session.garmin_workout_id,
+        "garmin_activity_id": session.garmin_activity_id,
         "pushed_at": session.pushed_at,
     }
     if include_steps:
@@ -324,6 +335,15 @@ def _preview_annotations() -> dict[str, bool]:
     }
 
 
+def _garmin_annotations() -> dict[str, bool]:
+    return {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
+
+
 def _write_annotations() -> dict[str, bool]:
     return {
         "readOnlyHint": False,
@@ -331,6 +351,177 @@ def _write_annotations() -> dict[str, bool]:
         "idempotentHint": False,
         "openWorldHint": False,
     }
+
+
+def _date_prop(description: str) -> dict[str, Any]:
+    return {"type": "string", "format": "date", "description": description}
+
+
+def _names_prop(catalog: dict[str, Any], description: str) -> dict[str, Any]:
+    return {
+        "type": "array",
+        "items": {"type": "string", "enum": [*catalog.keys(), "all"]},
+        "description": description,
+    }
+
+
+def _garmin_tool_definitions() -> list[dict[str, Any]]:
+    """Outils de lecture Garmin Connect, basés sur la connexion Garmin de Mi Coach."""
+    timeseries = {
+        "type": "boolean",
+        "default": False,
+        "description": "true pour obtenir les séries temporelles complètes (réponses beaucoup plus lourdes).",
+    }
+    return [
+        {
+            "name": "garmin_list_activities",
+            "description": (
+                "Lister toutes les activités Garmin, tous sports confondus (course, padel, vélo, natation, "
+                "musculation, marche, ski...), avec durée, distance, allure, FC, calories, Training Effect, "
+                "charge d'entraînement, zones FC et totaux par sport. Filtre facultatif par type, par exemple "
+                "'padel', 'running', 'cycling', 'strength'. Période de 366 jours maximum."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_date": _date_prop("Début ISO. Par défaut : il y a 30 jours."),
+                    "to_date": _date_prop("Fin ISO. Par défaut : aujourd'hui."),
+                    "activity_type": {"type": "string", "description": "Filtre souple sur le type Garmin (typeKey) ou le nom, par exemple 'padel'."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": garmin_data.MAX_ACTIVITIES, "default": 100},
+                    "include_raw": {"type": "boolean", "default": False, "description": "Inclure le JSON Garmin brut de chaque activité."},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+        {
+            "name": "garmin_get_activity",
+            "description": (
+                "Lire le détail complet d'une activité Garmin : résumé, laps, intervalles, temps par zone "
+                "cardiaque et de puissance, météo, séries de renforcement, équipement et séries temporelles "
+                "(FC, allure, altitude, cadence, GPS)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["activity_id"],
+                "properties": {
+                    "activity_id": {"type": "string", "description": "Identifiant Garmin de l'activité (activity_id renvoyé par garmin_list_activities)."},
+                    "sections": _names_prop(
+                        garmin_data.ACTIVITY_SECTIONS,
+                        "Sections à lire. Par défaut : summary, splits, hr_zones, weather. 'all' pour tout.",
+                    ),
+                    "include_timeseries": timeseries,
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+        {
+            "name": "garmin_get_sleep",
+            "description": (
+                "Lire le sommeil nuit par nuit avec moyennes : durée, phases profond/léger/paradoxal/éveil, "
+                "score et qualificatifs, horaires, HRV nocturne, FC repos, respiration, SpO2, stress nocturne, "
+                "recharge Body Battery. 31 nuits maximum."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_date": _date_prop("Première nuit (date du réveil). Par défaut : il y a 7 jours."),
+                    "to_date": _date_prop("Dernière nuit (date du réveil). Par défaut : aujourd'hui."),
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+        {
+            "name": "garmin_get_daily_health",
+            "description": (
+                "Lire les données santé et récupération jour par jour : "
+                + "; ".join(f"{name} ({label})" for name, (_, label) in garmin_data.DAILY_METRICS.items())
+                + ". 31 jours maximum, et 120 combinaisons jours × métriques maximum par appel."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_date": _date_prop("Début ISO. Par défaut : aujourd'hui."),
+                    "to_date": _date_prop("Fin ISO. Par défaut : from_date."),
+                    "metrics": _names_prop(
+                        garmin_data.DAILY_METRICS,
+                        "Métriques à lire. Par défaut : " + ", ".join(garmin_data.DEFAULT_DAILY_METRICS) + ".",
+                    ),
+                    "include_timeseries": timeseries,
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+        {
+            "name": "garmin_get_trends",
+            "description": (
+                "Lire des tendances sur une période : "
+                + "; ".join(f"{name} ({label})" for name, (_, _, label) in garmin_data.RANGE_METRICS.items())
+                + ". 366 jours maximum."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from_date": _date_prop("Début ISO. Par défaut : il y a 90 jours."),
+                    "to_date": _date_prop("Fin ISO. Par défaut : aujourd'hui."),
+                    "metrics": _names_prop(
+                        garmin_data.RANGE_METRICS,
+                        "Métriques à lire. Par défaut : " + ", ".join(garmin_data.DEFAULT_RANGE_METRICS) + ".",
+                    ),
+                    "include_timeseries": timeseries,
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+        {
+            "name": "garmin_get_profile_and_performance",
+            "description": (
+                "Lire le profil Garmin et les performances : "
+                + "; ".join(f"{name} ({label})" for name, (_, label) in garmin_data.PROFILE_SECTIONS.items())
+                + "."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sections": _names_prop(
+                        garmin_data.PROFILE_SECTIONS,
+                        "Sections à lire. Par défaut : " + ", ".join(garmin_data.DEFAULT_PROFILE_SECTIONS) + ".",
+                    ),
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+        {
+            "name": "garmin_call",
+            "description": (
+                "Outil avancé : appeler directement une méthode de lecture de python-garminconnect quand aucun "
+                "autre outil ne couvre le besoin (badges, défis, équipement, plans Garmin Coach, workouts "
+                "planifiés, panneau solaire...). Lecture seule, liste blanche de méthodes."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["method"],
+                "properties": {
+                    "method": {"type": "string", "enum": sorted(garmin_data.READ_ONLY_METHODS)},
+                    "args": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {"type": ["string", "integer", "number"]},
+                        "default": [],
+                        "description": "Arguments positionnels, dates au format AAAA-MM-JJ.",
+                    },
+                    "include_timeseries": timeseries,
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _garmin_annotations(),
+        },
+    ]
 
 
 def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
@@ -369,6 +560,8 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
             "annotations": _read_annotations(),
         },
     ]
+    if "garmin:read" in scopes:
+        tools.extend(_garmin_tool_definitions())
     if "plan:write" in scopes:
         tools.extend(
             [
@@ -445,7 +638,111 @@ def _required_scope(tool_name: str) -> str:
         return "plan:read"
     if tool_name == "get_my_recent_activities":
         return "activity:read"
+    if tool_name in GARMIN_TOOLS:
+        return "garmin:read"
     return "plan:write"
+
+
+def _with_garmin_reader(db: DBSession, user: User, action):
+    """Ouvre la connexion Garmin déjà stockée dans Mi Coach et exécute ``action``."""
+    if not user.garmin_token_encrypted:
+        raise ValueError(
+            "Garmin n'est pas connecté pour ce compte. Connecte-le dans Mi Coach : Paramètres → Garmin Connect."
+        )
+    from app.services import garmin_client
+
+    try:
+        client = garmin_client.resume_client(user.garmin_token_encrypted)
+    except garmin_client.GarminError as exc:
+        raise ValueError(str(exc)) from exc
+    reader = garmin_data.GarminReader(client)
+    try:
+        return action(reader)
+    except garmin_data.GarminDataError:
+        raise
+    except Exception as exc:
+        raise ValueError(garmin_data.describe_garmin_error(exc)) from exc
+    finally:
+        new_token = garmin_client.export_token(client)
+        if new_token and new_token != user.garmin_token_encrypted:
+            try:
+                user.garmin_token_encrypted = new_token
+                db.add(user)
+                db.commit()
+            except Exception:
+                db.rollback()
+
+
+def _call_garmin_tool(db: DBSession, user: User, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    today = date.today()
+    timeseries = bool(arguments.get("include_timeseries", False))
+
+    if name == "garmin_list_activities":
+        end = garmin_data.parse_date(arguments.get("to_date"), "to_date", today)
+        start = garmin_data.parse_date(arguments.get("from_date"), "from_date", end - timedelta(days=30))
+        activity_type = arguments.get("activity_type")
+        if activity_type is not None and not isinstance(activity_type, str):
+            raise ValueError("activity_type doit être une chaîne")
+        limit = arguments.get("limit", 100)
+        include_raw = bool(arguments.get("include_raw", False))
+        return _tool_text(
+            _with_garmin_reader(
+                db, user, lambda r: r.list_activities(start, end, activity_type, limit, include_raw)
+            )
+        )
+
+    if name == "garmin_get_activity":
+        sections = garmin_data.pick_names(
+            arguments.get("sections"),
+            garmin_data.ACTIVITY_SECTIONS,
+            garmin_data.DEFAULT_ACTIVITY_SECTIONS,
+            "sections",
+        )
+        activity_id = arguments.get("activity_id")
+        return _tool_text(
+            _with_garmin_reader(db, user, lambda r: r.get_activity(activity_id, sections, timeseries))
+        )
+
+    if name == "garmin_get_sleep":
+        end = garmin_data.parse_date(arguments.get("to_date"), "to_date", today)
+        start = garmin_data.parse_date(arguments.get("from_date"), "from_date", end - timedelta(days=6))
+        return _tool_text(_with_garmin_reader(db, user, lambda r: r.sleep_history(start, end)))
+
+    if name == "garmin_get_daily_health":
+        start = garmin_data.parse_date(arguments.get("from_date"), "from_date", today)
+        end = garmin_data.parse_date(arguments.get("to_date"), "to_date", start)
+        metrics = garmin_data.pick_names(
+            arguments.get("metrics"), garmin_data.DAILY_METRICS, garmin_data.DEFAULT_DAILY_METRICS, "metrics"
+        )
+        return _tool_text(
+            _with_garmin_reader(db, user, lambda r: r.daily_health(start, end, metrics, timeseries))
+        )
+
+    if name == "garmin_get_trends":
+        end = garmin_data.parse_date(arguments.get("to_date"), "to_date", today)
+        start = garmin_data.parse_date(arguments.get("from_date"), "from_date", end - timedelta(days=90))
+        metrics = garmin_data.pick_names(
+            arguments.get("metrics"), garmin_data.RANGE_METRICS, garmin_data.DEFAULT_RANGE_METRICS, "metrics"
+        )
+        return _tool_text(
+            _with_garmin_reader(db, user, lambda r: r.range_metrics(start, end, metrics, timeseries))
+        )
+
+    if name == "garmin_get_profile_and_performance":
+        sections = garmin_data.pick_names(
+            arguments.get("sections"),
+            garmin_data.PROFILE_SECTIONS,
+            garmin_data.DEFAULT_PROFILE_SECTIONS,
+            "sections",
+        )
+        return _tool_text(_with_garmin_reader(db, user, lambda r: r.profile(sections)))
+
+    if name == "garmin_call":
+        method = arguments.get("method")
+        args = arguments.get("args") or []
+        return _tool_text(_with_garmin_reader(db, user, lambda r: r.raw_call(method, args, timeseries)))
+
+    raise KeyError(f"Outil inconnu : {name}")
 
 
 def _call_tool(
@@ -458,6 +755,9 @@ def _call_tool(
     required_scope = _required_scope(name)
     if required_scope not in auth.scopes:
         raise PermissionError(f"Scope requis : {required_scope}")
+
+    if name in GARMIN_TOOLS:
+        return _call_garmin_tool(db, user, name, arguments)
 
     if name == "get_my_profile":
         return _tool_text(
@@ -884,6 +1184,7 @@ async def oauth_authorize_page(
                 "profile:read": "Lire mon profil et mes allures",
                 "plan:read": "Lire mon programme et mes séances",
                 "activity:read": "Lire mes ressentis et activités",
+                "garmin:read": "Lire mes données Garmin : activités de tous sports, sommeil, HRV, stress, Body Battery, santé et performances",
                 "plan:write": "Proposer et appliquer des changements de programme",
             },
         },
@@ -1030,7 +1331,7 @@ async def create_mcp_token(
             token_hash=_hash_token(raw_token),
             token_prefix=raw_token[:12],
             label=clean_label,
-            scope="profile:read plan:read activity:read",
+            scope="profile:read plan:read activity:read garmin:read",
         )
     )
     db.commit()
