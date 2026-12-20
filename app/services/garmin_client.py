@@ -80,6 +80,17 @@ def resume_client(token_encrypted: bytes) -> Garmin:
     return client
 
 
+def export_token(client: Garmin) -> bytes | None:
+    """Renvoie le token courant chiffre (apres un eventuel refresh), ou None."""
+    try:
+        token_str = client.client.dumps()
+    except Exception:
+        return None
+    if not token_str or len(token_str) <= 512:
+        return None
+    return encrypt(token_str)
+
+
 def push_running_workout(
     token_encrypted: bytes,
     workout: RunningWorkout,

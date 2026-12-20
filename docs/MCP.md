@@ -21,6 +21,7 @@ Les permissions sont séparées :
 - `profile:read`, lire le profil et les allures ;
 - `plan:read`, lire le programme et les séances ;
 - `activity:read`, lire les ressentis et activités ;
+- `garmin:read`, lire les données Garmin Connect (activités de tous sports, sommeil, santé, performances) ;
 - `plan:write`, proposer et appliquer des changements de programme.
 
 ## Outils disponibles
@@ -30,6 +31,18 @@ Tous les tokens peuvent utiliser :
 - `get_my_profile`, pour lire le profil, les allures et le plan actif ;
 - `get_my_training_plan`, pour lire les séances, les étapes, les ressentis et les informations Garmin disponibles ;
 - `get_my_recent_activities`, pour lire les séances passées et les données réellement enregistrées afin d'adapter le coaching.
+
+Un token qui possède `garmin:read` peut aussi lire Garmin Connect, en réutilisant le compte Garmin déjà connecté dans Mi Coach (aucun nouvel identifiant Garmin n'est demandé) :
+
+- `garmin_list_activities`, toutes les activités, tous sports confondus (course, padel, vélo, renforcement...), avec FC, calories, Training Effect, charge, zones et totaux par sport, filtrables par type (`activity_type="padel"`), sur 366 jours maximum ;
+- `garmin_get_activity`, le détail d'une activité : résumé, laps, intervalles, zones FC et puissance, météo, séries de renforcement, équipement, séries temporelles et GPS ;
+- `garmin_get_sleep`, le sommeil nuit par nuit avec moyennes : phases, score, horaires, HRV, FC repos, respiration, SpO2, stress, Body Battery, sur 31 nuits maximum ;
+- `garmin_get_daily_health`, les métriques journalières : résumé, FC, HRV, stress, Body Battery, respiration, SpO2, pas, étages, minutes intensives, hydratation, Training Readiness, Training Status, VO2 max, âge physique, nutrition, cycle... ;
+- `garmin_get_trends`, les tendances : pas, stress, minutes intensives, Body Battery, poids et composition, tension, Endurance Score, Hill Score, tolérance de course, prédictions de course ;
+- `garmin_get_profile_and_performance`, le profil et les performances : réglages et zones, records, prédictions, seuil lactique, FTP, appareils, objectifs, badges, plans Garmin Coach ;
+- `garmin_call`, outil avancé qui appelle directement une méthode de lecture de `python-garminconnect` figurant dans une liste blanche.
+
+Les longues séries temporelles sont résumées par défaut ; `include_timeseries=true` renvoie les séries complètes. Une métrique indisponible (montre non compatible, aucune donnée) est signalée dans `errors` sans bloquer le reste. Les tokens créés avant l'ajout de `garmin:read` doivent être recréés, ou la connexion OAuth refaite, pour voir ces outils.
 
 Un token OAuth qui possède `plan:write` peut aussi utiliser :
 
@@ -79,7 +92,8 @@ Les tokens manuels sont limités à la lecture. Ils ne peuvent pas modifier le p
 - Les codes d'autorisation expirent après cinq minutes et ne peuvent être utilisés qu'une fois.
 - Les propositions de modification expirent après dix minutes.
 - Les requêtes navigateur cross-origin sont rejetées par le serveur MCP.
-- L'accès à Garmin n'est pas automatiquement élargi par MCP.
+- L'accès à Garmin passe par la permission séparée `garmin:read`, en lecture seule : aucune méthode Garmin d'écriture ou de suppression n'est exposée.
+- Le token Garmin reste chiffré dans Mi Coach et n'est jamais transmis au client MCP.
 
 ## Permissions des outils
 
