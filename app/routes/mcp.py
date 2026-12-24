@@ -51,6 +51,11 @@ from app.services.mcp_session_changes import (
     apply_change_plan,
     build_change_plan,
 )
+from app.services.pace_profile import (
+    PaceProfileError,
+    apply_pace_profile_change,
+    build_pace_profile_change,
+)
 from app.services.program_import import (
     MAX_PROGRAM_CHARS,
     ProgramImportError,
@@ -717,6 +722,41 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
                 },
                 _preview_apply_program_definition(),
                 {
+                    "name": "preview_pace_profile_change",
+                    "description": "Prévisualiser un changement des allures de référence du profil (EF et zones) et son effet sur les séances futures, sans rien modifier. Le profil est la source des allures : chaque étape future non validée et non envoyée à Garmin qui suivait l'ancienne allure du profil prend la nouvelle. Les étapes réglées à la main sur une autre valeur sont conservées, sauf resync_all_sessions=true. Pour changer une allure de zone (ex. passer le Seuil 60 à 3:45), utiliser cet outil plutôt que modifier les séances une par une.",
+                    "annotations": _preview_annotations(),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "paces": {
+                                "type": "object",
+                                "description": "Allures à changer, au format M:SS en min/km. Clés : ef_fast, ef_slow (bornes rapide et lente de l'EF), s60, s30, vma, tempo, sweet_spot, aerobic, race_10k, race_half, race_marathon. Changer l'EF ne recalcule pas les autres zones.",
+                                "additionalProperties": {"type": "string", "pattern": "^\\d{1,2}:\\d{2}$"},
+                            },
+                            "resync_all_sessions": {
+                                "type": "boolean",
+                                "default": False,
+                                "description": "true pour aligner toutes les étapes futures modifiables sur les allures du profil, y compris celles réglées à la main.",
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "name": "apply_pace_profile_change",
+                    "description": "Appliquer un changement d'allures du profil (et le recalage des séances futures) après confirmation explicite de l'utilisateur.",
+                    "annotations": _write_annotations(),
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["proposal_id", "confirm"],
+                        "properties": {
+                            "proposal_id": {"type": "string"},
+                            "confirm": {"type": "boolean"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                {
                     "name": "preview_program_change",
                     "description": "Valider un fichier Markdown Mi Coach, calculer le diff et créer une proposition sans modifier le programme. Le format est décrit par get_program_format_instructions.",
                     "annotations": _preview_annotations(),
@@ -1047,6 +1087,99 @@ def _call_tool(
 
     if name == "apply_session_changes":
         return _tool_text(_apply_session_proposal(db, user, arguments))
+
+    if name == "preview_pace_profile_change":
+        profile = _profile_for_user(db, user.id)
+        if profile is None:
+            raise ValueError("Le profil running doit être créé avant toute modification.")
+        try:
+            change = build_pace_profile_change(
+                db,
+                user.id,
+                profile,
+                arguments.get("paces"),
+                resync_all=bool(arguments.get("resync_all_sessions", False)),
+            )
+        except PaceProfileError as exc:
+            raise ValueError(str(exc)) from exc
+        proposal_id = _new_identifier("prop_")
+        expires_at = _utc_now() + _PROPOSAL_TTL
+        preview = {
+            "proposal_id": proposal_id,
+            "expires_at": expires_at,
+            **change.preview(),
+            "warning": "Les séances passées, validées ou déjà envoyées à Garmin ne sont pas modifiées.",
+        }
+        db.add(
+            MCPChangeProposal(
+                proposal_id=proposal_id,
+                user_id=user.id,
+                operation="pace_profile",
+                payload_json=json.dumps(
+                    {
+                        "paces": arguments.get("paces") or {},
+                        "resync_all_sessions": bool(arguments.get("resync_all_sessions", False)),
+                    },
+                    ensure_ascii=False,
+                ),
+                preview_json=json.dumps(preview, ensure_ascii=False, default=str),
+                current_fingerprint=_fingerprint_plan(db, user.id),
+                expires_at=expires_at,
+            )
+        )
+        db.commit()
+        return _tool_text(preview)
+
+    if name == "apply_pace_profile_change":
+        proposal_id = arguments.get("proposal_id")
+        if not isinstance(proposal_id, str):
+            raise ValueError("proposal_id est obligatoire")
+        if arguments.get("confirm") is not True:
+            raise ValueError("confirm=true est obligatoire pour appliquer une proposition")
+        proposal = db.exec(
+            select(MCPChangeProposal)
+            .where(MCPChangeProposal.proposal_id == proposal_id)
+            .where(MCPChangeProposal.user_id == user.id)
+            .where(MCPChangeProposal.operation == "pace_profile")
+        ).first()
+        if proposal is None:
+            raise ValueError("Proposition inconnue ou non accessible")
+        now = _utc_now()
+        if proposal.applied_at is not None:
+            raise ValueError("Cette proposition a déjà été appliquée")
+        if proposal.expires_at <= now:
+            raise ValueError("Cette proposition a expiré. Crée un nouvel aperçu")
+        if proposal.current_fingerprint != _fingerprint_plan(db, user.id):
+            raise ValueError("Le programme a changé depuis l'aperçu. Crée une nouvelle proposition")
+        profile = _profile_for_user(db, user.id)
+        if profile is None:
+            raise ValueError("Le profil running doit être créé avant toute modification.")
+        payload = json.loads(proposal.payload_json)
+        expected = json.loads(proposal.preview_json).get("profile_changes", {})
+        try:
+            change = build_pace_profile_change(
+                db,
+                user.id,
+                profile,
+                payload.get("paces"),
+                resync_all=bool(payload.get("resync_all_sessions", False)),
+            )
+            if change.preview()["profile_changes"] != expected:
+                raise PaceProfileError("Le profil a changé depuis l'aperçu. Crée une nouvelle proposition")
+            updated = apply_pace_profile_change(db, profile, change)
+        except PaceProfileError as exc:
+            raise ValueError(str(exc)) from exc
+        proposal.applied_at = now
+        db.add(proposal)
+        db.commit()
+        return _tool_text(
+            {
+                "applied": True,
+                "proposal_id": proposal_id,
+                "profile_changes": expected,
+                "updated_step_count": updated,
+            }
+        )
 
     if name == "preview_program_change":
         markdown = arguments.get("markdown")

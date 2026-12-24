@@ -53,7 +53,11 @@ Un token OAuth qui possède `plan:write` peut aussi utiliser :
 - `apply_program_change`, pour appliquer une proposition après confirmation explicite ;
 - `preview_session_changes`, pour créer, modifier, déplacer ou supprimer plusieurs séances (schéma complet des opérations dans la définition de l'outil) ;
 - `preview_apply_program`, pour appliquer les semaines `from_week` à `to_week` d'un programme à la place d'une plage de séances (ids ou dates), calées sur une date de course ou de début ;
-- `apply_session_changes`, pour appliquer ces opérations après confirmation explicite (les propositions de `preview_apply_program` sont aussi acceptées par `apply_program_change`).
+- `apply_session_changes`, pour appliquer ces opérations après confirmation explicite (les propositions de `preview_apply_program` sont aussi acceptées par `apply_program_change`) ;
+- `preview_pace_profile_change`, pour changer les allures de référence du profil (EF, Seuil 60, Tempo…) et voir quelles étapes des séances futures seront recalées ;
+- `apply_pace_profile_change`, pour appliquer ce changement après confirmation explicite.
+
+Le profil est la source des allures. Quand une allure du profil change, chaque étape future non validée et non envoyée à Garmin qui suivait l'ancienne valeur prend la nouvelle ; une étape réglée à la main sur une autre valeur est conservée (sauf `resync_all_sessions=true`). Pour changer l'allure d'une zone, l'agent doit passer par ces outils plutôt que modifier les séances une par une.
 
 Les opérations individuelles acceptées sont :
 
