@@ -23,6 +23,7 @@ from app.models import (
 )
 from app.services.workout_builder import (
     estimate_duration_and_distance,
+    widen_pace_zone,
     pace_min_per_km_to_m_per_s,
     pace_str_to_min_per_km,
     session_to_running_workout,
@@ -207,7 +208,10 @@ def test_repeat_group_seance_intense_facile():
     seuil_step, recup_step = repeat["workoutSteps"]
     assert seuil_step["stepType"]["stepTypeKey"] == "interval"
     assert seuil_step["endConditionValue"] == 60.0
-    assert math.isclose(seuil_step["targetValueOne"], seuil, rel_tol=1e-3)
+    # Allure unique : Garmin recoit une zone de +/- 5 s/km autour de 4:20/km
+    assert seuil_step["targetValueOne"] < seuil < seuil_step["targetValueTwo"]
+    assert math.isclose(1000 / seuil_step["targetValueOne"], 265, abs_tol=0.01)
+    assert math.isclose(1000 / seuil_step["targetValueTwo"], 255, abs_tol=0.01)
     assert recup_step["stepType"]["stepTypeKey"] == "recovery"
     assert recup_step["targetType"]["workoutTargetTypeKey"] == "no.target"
 
@@ -295,3 +299,25 @@ def test_lap_button_no_end_condition_value():
     step = rw.to_dict()["workoutSegments"][0]["workoutSteps"][0]
     assert step["endCondition"]["conditionTypeKey"] == "lap.button"
     assert step.get("endConditionValue") is None
+
+
+def test_single_pace_target_gets_tolerance():
+    """3:40/km seul doit devenir 3:35-3:45/km pour la montre."""
+    speed = 1000 / 220
+    steps = [
+        _make_step(
+            1,
+            duration_value=420,
+            target_type=TargetType.pace,
+            target_low=speed,
+            target_high=speed,
+        )
+    ]
+    step = session_to_running_workout(_make_session(steps)).to_dict()["workoutSegments"][0]["workoutSteps"][0]
+    assert math.isclose(1000 / step["targetValueOne"], 225, abs_tol=0.01)
+    assert math.isclose(1000 / step["targetValueTwo"], 215, abs_tol=0.01)
+
+
+def test_wide_pace_range_is_unchanged():
+    low, high = 1000 / 312, 1000 / 282  # EF 4:42-5:12
+    assert widen_pace_zone(low, high) == (low, high)

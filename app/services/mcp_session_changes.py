@@ -66,6 +66,22 @@ def _editable_session(db: DBSession, user: User, session_id: Any) -> Session:
     return session
 
 
+# Allures exprimées en m/s : 1,5 m/s = 11:07/km, 7 m/s = 2:23/km. En dehors,
+# il s'agit presque toujours d'une erreur d'unité (secondes/km ou min/km).
+MIN_PACE_M_PER_S = 1.5
+MAX_PACE_M_PER_S = 7.0
+
+
+def _check_pace_speed(value: Any, where: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, (int, float)) or not MIN_PACE_M_PER_S <= value <= MAX_PACE_M_PER_S:
+        raise SessionChangeError(
+            f"{where} doit être une vitesse en m/s entre {MIN_PACE_M_PER_S} et {MAX_PACE_M_PER_S} "
+            "(ex : 3:40/km = 1000/220 = 4.545). Les allures ne sont pas en secondes ni en min/km."
+        )
+
+
 def _validate_step(raw: Any, index: int) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise SessionChangeError(f"steps[{index}] doit être un objet")
@@ -111,6 +127,9 @@ def _validate_step(raw: Any, index: int) -> dict[str, Any]:
             raise SessionChangeError(f"steps[{index}].{field} invalide")
     if target_type == "no_target" and (result["target_low"] is not None or result["target_high"] is not None):
         raise SessionChangeError(f"steps[{index}] ne peut pas avoir de cibles avec target_type=no_target")
+    if target_type == "pace":
+        _check_pace_speed(result["target_low"], f"steps[{index}].target_low")
+        _check_pace_speed(result["target_high"], f"steps[{index}].target_high")
     return result
 
 
@@ -141,6 +160,8 @@ def _validate_pace_updates(db: DBSession, session: Session, raw_updates: Any) ->
             raise SessionChangeError(f"pace_updates[{index}] doit contenir target_low et target_high")
         if low > high:
             raise SessionChangeError(f"pace_updates[{index}] doit avoir target_low <= target_high")
+        _check_pace_speed(low, f"pace_updates[{index}].target_low")
+        _check_pace_speed(high, f"pace_updates[{index}].target_high")
         updates.append({"step_id": raw["step_id"], "target_low": low, "target_high": high})
     return updates
 

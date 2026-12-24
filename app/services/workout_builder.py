@@ -128,6 +128,33 @@ class _StepRefs:
     pace_factor: float = 1.0
 
 
+# Marge appliquee autour d'une allure cible unique (ex : Seuil 60 a 3:40/km).
+# Sans marge, Garmin recoit une zone de largeur nulle (3:40 -> 3:40) : la
+# montre ne peut pas indiquer correctement si l'athlete est trop lent ou trop
+# rapide et le score de conformite Garmin tombe a 0.
+SINGLE_PACE_TOLERANCE_SEC_PER_KM = 5.0
+
+
+def widen_pace_zone(
+    low: float, high: float, tolerance_sec_per_km: float = SINGLE_PACE_TOLERANCE_SEC_PER_KM
+) -> tuple[float, float]:
+    """Garantit une zone d'allure d'au moins 2 x `tolerance` secondes/km.
+
+    `low` et `high` sont en m/s avec low <= high. Une zone plus etroite (ou une
+    allure unique) est elargie autour de son centre, en secondes/km.
+    """
+    if low <= 0 or high <= 0 or tolerance_sec_per_km <= 0:
+        return low, high
+    slow_sec = 1000.0 / low
+    fast_sec = 1000.0 / high
+    if slow_sec - fast_sec >= 2 * tolerance_sec_per_km:
+        return low, high
+    center = (slow_sec + fast_sec) / 2.0
+    fast_sec = max(center - tolerance_sec_per_km, 1.0)
+    slow_sec = center + tolerance_sec_per_km
+    return 1000.0 / slow_sec, 1000.0 / fast_sec
+
+
 def adjust_pace_m_per_s(value: float | None, adjustment_pct: float) -> float | None:
     """Applique un ajustement d'allure (en %) a une vitesse en m/s.
 
@@ -164,6 +191,7 @@ def _target_payload(step: DBStep, pace_adjustment_pct: float = 0.0) -> dict[str,
             high = adjust_pace_m_per_s(high, pace_adjustment_pct) or high
         if low > high:
             low, high = high, low
+        low, high = widen_pace_zone(low, high)
         return {
             "targetType": _TARGET_PACE_ZONE,
             "targetValueOne": low,

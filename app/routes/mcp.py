@@ -576,7 +576,7 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
                                 "type": "array",
                                 "minItems": 1,
                                 "maxItems": 20,
-                                "description": "Opérations create, update, move ou delete. Les séances passées, validées ou envoyées à Garmin sont protégées.",
+                                "description": "Opérations create, update, move ou delete. Les séances passées, validées ou envoyées à Garmin sont protégées. Allures : target_low et target_high sont des vitesses en m/s (vitesse = 1000 / secondes par km ; 3:40/km = 4.545), avec target_low = borne lente <= target_high = borne rapide. Pour changer une allure, utiliser update avec pace_updates [{step_id, target_low, target_high}]. Une allure unique (low = high) reçoit automatiquement une marge de ±5 s/km sur la montre.",
                                 "items": {"type": "object"}
                             }
                         },

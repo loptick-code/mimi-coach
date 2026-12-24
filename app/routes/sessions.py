@@ -45,14 +45,30 @@ _TARGET_LABELS = {"ef": "EF", **PACE_LABELS}
 
 
 def _pace_options(profile: TrainingProfile | None) -> list[dict[str, str]]:
-    """Construit les cibles proposées dans le formulaire depuis l'EF du profil."""
+    """Construit les cibles proposées dans le formulaire depuis le profil.
+
+    Les allures enregistrées dans le profil (y compris celles réglées à la
+    main) priment sur le calcul automatique depuis l'EF.
+    """
     targets: dict[str, int] = {}
     if profile is not None and profile.ef_fast_sec_per_km and profile.ef_slow_sec_per_km:
-        targets = calculate_pace_targets(
-            profile.goal,
-            profile.ef_fast_sec_per_km,
-            profile.ef_slow_sec_per_km,
-        )
+        try:
+            targets = calculate_pace_targets(
+                profile.goal,
+                profile.ef_fast_sec_per_km,
+                profile.ef_slow_sec_per_km,
+            )
+        except ValueError:
+            targets = {}
+    if profile is not None:
+        try:
+            stored = json.loads(profile.pace_targets_json or "{}")
+        except (TypeError, json.JSONDecodeError):
+            stored = {}
+        if isinstance(stored, dict):
+            for key, value in stored.items():
+                if key in PACE_LABELS and isinstance(value, (int, float)) and value > 0:
+                    targets[key] = int(value)
 
     options = [{"key": "no_target", "label": "Sans cible", "fast": "", "slow": ""}]
     if profile is not None and profile.ef_fast_sec_per_km and profile.ef_slow_sec_per_km:
@@ -70,6 +86,8 @@ def _pace_options(profile: TrainingProfile | None) -> list[dict[str, str]]:
             "fast": seconds_to_pace(value),
             "slow": seconds_to_pace(value),
         })
+    # Cible libre : conserve une allure définie par l'agent ou saisie à la main.
+    options.append({"key": "custom", "label": "Personnalisée", "fast": "", "slow": ""})
     return options
 
 
@@ -839,16 +857,21 @@ async def admin_create_session(
                 step.duration_value = step.duration_value * 60
 
             target_key = str(raw.get("target_key") or "no_target")
-            target_type = TargetType.pace if target_key in _TARGET_LABELS else _safe_enum(
+            is_pace_key = target_key in _TARGET_LABELS or target_key == "custom"
+            target_type = TargetType.pace if is_pace_key else _safe_enum(
                 TargetType, raw.get("target_type"), TargetType.no_target
             )
             step.target_type = target_type
             if target_key in _TARGET_LABELS:
                 step.label = _TARGET_LABELS[target_key]
             if target_type == TargetType.pace:
-                selected_option = pace_option_map.get(target_key)
-                target_low_raw = selected_option["fast"] if selected_option else raw.get("target_low")
-                target_high_raw = selected_option["slow"] if selected_option else raw.get("target_high")
+                # Les valeurs envoyées par le formulaire font foi : elles
+                # reprennent l'allure enregistrée de l'étape (par exemple
+                # modifiée par l'agent) ou celle du profil si l'athlète a
+                # changé de zone. Le profil ne sert que de repli.
+                selected_option = pace_option_map.get(target_key) or {}
+                target_low_raw = raw.get("target_low") or selected_option.get("fast")
+                target_high_raw = raw.get("target_high") or selected_option.get("slow")
                 try:
                     low = pace_min_per_km_to_m_per_s(
                         pace_str_to_min_per_km(str(target_low_raw or ""))

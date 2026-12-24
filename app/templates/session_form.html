@@ -110,7 +110,7 @@
       <div id="steps" class="flex flex-col" style="gap: 10px;"></div>
 
       <div style="margin-top: 14px; padding: 10px 14px; border-radius: 12px; background: var(--accent-soft); font-size: 12px; color: var(--accent-deep); line-height: 1.55;">
-        <strong>Astuce</strong> : entre une allure au format <code style="font-family: monospace; background: var(--paper); padding: 1px 4px; border-radius: 4px;">5:34</code> (min:sec /km).
+        <strong>Astuce</strong> : les allures enregistrées de chaque étape sont conservées. Choisis une zone pour reprendre l'allure de ton profil, ou « Personnalisée » pour saisir ta propre allure au format <code style="font-family: monospace; background: var(--paper); padding: 1px 4px; border-radius: 4px;">5:34</code> (min:sec /km).
         Pour répéter des étapes, ajoute d'abord un "Bloc répété" puis attache-y les étapes via le menu.
       </div>
     </div>
@@ -304,12 +304,16 @@
   };
 
   function inferTargetKey(label, targetType) {
-    if (targetType === 'no_target') return 'no_target';
+    if (targetType !== 'pace') return 'no_target';
     const normalized = (label || '').trim().toLowerCase();
-    return Object.entries(targetLabels).find(([, value]) => value.toLowerCase() === normalized)?.[0] || 'no_target';
+    return Object.entries(targetLabels)
+      .find(([key, value]) => !['no_target', 'custom'].includes(key) && value.toLowerCase() === normalized)?.[0]
+      || 'custom';
   }
 
-  function applyTargetType(el, targetKey) {
+  // `initial` contient les allures enregistrées de l'étape : elles sont
+  // affichées telles quelles au lieu d'être remplacées par celles du profil.
+  function applyTargetType(el, targetKey, initial) {
     const lowWrap = el.querySelector('.target-low-wrap');
     const highWrap = el.querySelector('.target-high-wrap');
     const low = el.querySelector('.target-low-input');
@@ -320,15 +324,21 @@
     const zone = el.querySelector('.target-key-select');
     const option = zone?.querySelector(`option[value="${targetKey}"]`);
     const showRange = targetKey !== 'no_target';
+    const isCustom = targetKey === 'custom';
     if (zone) zone.value = option ? targetKey : 'no_target';
     if (targetType) targetType.value = showRange ? 'pace' : 'no_target';
-    if (option) {
+    if (showRange && initial && initial.low) {
+      low.value = initial.low;
+      high.value = initial.high || initial.low;
+    } else if (option && !isCustom) {
       low.value = option.dataset.fast || '';
       high.value = option.dataset.slow || '';
     } else if (!showRange) {
       low.value = '';
       high.value = '';
     }
+    low.readOnly = !isCustom;
+    high.readOnly = !isCustom;
     lowWrap.style.opacity = showRange ? '1' : '0.4';
     highWrap.style.opacity = showRange ? '1' : '0.4';
     low.disabled = !showRange;
@@ -336,7 +346,9 @@
     lowLabel.textContent = showRange ? 'rapide' : '';
     highLabel.textContent = showRange ? 'lent' : '';
     const label = el.querySelector('.label-input');
-    if (label && showRange) {
+    if (label && isCustom) {
+      label.readOnly = false;
+    } else if (label && showRange) {
       label.value = targetLabels[targetKey] || label.value;
       label.readOnly = true;
     } else if (label) {
@@ -377,9 +389,8 @@
       set('.duration-input', fill.duration_value);
       set('.repeat-count-input', fill.repeat_count);
       set('.parent-select', fill.parent_idx);
-      const inferredKey = Object.entries(targetLabels).find(([, value]) => value.toLowerCase() === (fill.target_key || '').toLowerCase())?.[0]
-        || inferTargetKey(fill.label, fill.target_type);
-      applyTargetType(node, inferredKey);
+      const inferredKey = inferTargetKey(normalizedLabel, fill.target_type);
+      applyTargetType(node, inferredKey, { low: fill.target_low, high: fill.target_high });
       applyDurationType(node, fill.duration_type || 'time');
       if (kind === 'step' && fill.type) node.querySelector('.type-dot').className = 'type-dot type-' + fill.type;
     } else {
