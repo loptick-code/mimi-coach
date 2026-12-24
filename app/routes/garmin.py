@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
@@ -126,10 +127,16 @@ async def export_session(
         db.add(athlete)
         db.commit()
 
+    # Planifie la séance à sa date, ou aujourd'hui si elle est déjà passée,
+    # pour qu'elle apparaisse sur la montre à la prochaine synchronisation.
+    schedule_date = max(s.date, date.today())
+
     try:
-        workout_id = garmin_client.push_running_workout(
+        export = garmin_client.export_running_workout(
             athlete.garmin_token_encrypted,
             workout,
+            schedule_date=schedule_date,
+            replace_workout_id=s.garmin_workout_id,
             on_token_refreshed=_persist_token,
         )
     except garmin_client.GarminError as exc:
@@ -141,35 +148,22 @@ async def export_session(
             status_code=303,
         )
 
-    device_push_error: str | None = None
-    try:
-        garmin_client.push_workout_to_device(
-            athlete.garmin_token_encrypted,
-            workout_id,
-            on_token_refreshed=_persist_token,
-        )
-    except garmin_client.GarminError as exc:
-        # Le workout est déjà dans Garmin Connect. On conserve donc le succès
-        # de l'upload et on informe l'athlète si l'envoi vers l'appareil échoue.
-        device_push_error = str(exc)
-
-    s.garmin_workout_id = workout_id
+    s.garmin_workout_id = export.workout_id
     s.pushed_at = datetime.now(timezone.utc)
-    # L'upload Garmin Connect est réussi. Une éventuelle erreur d'envoi vers
-    # l'appareil ne doit pas transformer la séance en erreur générale dans le
-    # programme, sinon elle paraît échouée alors qu'elle est bien exportée.
+    # L'upload Garmin Connect est réussi : un avertissement (planification,
+    # suppression de l'ancienne version) ne doit pas faire passer la séance
+    # pour un export en échec, ni pousser l'athlète à ré-exporter.
     s.last_push_error = None
     db.add(s)
     db.commit()
-    if device_push_error:
-        return RedirectResponse(
-            url=f"/sessions/{session_id}?success=exported&device_push_failed=1",
-            status_code=303,
-        )
-    return RedirectResponse(
-        url=f"/sessions/{session_id}?success=exported",
-        status_code=303,
-    )
+    params: dict[str, str] = {"success": "exported"}
+    if export.scheduled:
+        params["scheduled"] = schedule_date.isoformat()
+    else:
+        params["not_scheduled"] = "1"
+    if export.warning:
+        params["warning"] = export.warning[:300]
+    return RedirectResponse(url=f"/sessions/{session_id}?{urlencode(params)}", status_code=303)
 
 
 @router.get("/sessions/{session_id}/json")

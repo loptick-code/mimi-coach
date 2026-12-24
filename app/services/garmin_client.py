@@ -123,32 +123,72 @@ def push_running_workout(
     return int(workout_id)
 
 
-def push_workout_to_device(
-    token_encrypted: bytes,
-    workout_id: int,
-    on_token_refreshed: Callable[[bytes], None] | None = None,
-) -> None:
-    """Envoie un workout Garmin vers le dernier appareil utilisé.
+@dataclass
+class WorkoutExportResult:
+    """Resultat d'un export : workout cree + eventuel avertissement non bloquant."""
 
-    Garmin Connect effectue ensuite la synchronisation vers la montre. Cette
-    étape utilise l'endpoint Garmin « Send to device », distinct de l'upload
-    dans la bibliothèque des workouts.
+    workout_id: int
+    scheduled: bool
+    warning: str | None = None
+
+
+def export_running_workout(
+    token_encrypted: bytes,
+    workout: RunningWorkout,
+    schedule_date: _dt.date | None = None,
+    replace_workout_id: int | str | None = None,
+    on_token_refreshed: Callable[[bytes], None] | None = None,
+) -> WorkoutExportResult:
+    """Envoie une seance dans Garmin Connect et la planifie dans le calendrier.
+
+    - Une seule authentification Garmin pour tout l'export (la fonction
+      serverless est limitee a 30 s).
+    - Si la seance avait deja ete exportee, l'ancien workout est supprime pour
+      eviter les doublons sur la montre (best-effort).
+    - La planification au calendrier est ce qui fait arriver la seance sur la
+      montre a la prochaine synchronisation. garminconnect 0.3.6 n'expose pas
+      d'endpoint « envoyer vers l'appareil » : l'ancien appel echouait donc
+      systematiquement et affichait un faux message d'echec.
     """
     client = resume_client(token_encrypted)
-    push_method = getattr(client, "push_workout_to_device", None)
-    if not callable(push_method):
-        raise GarminError(
-            "La version de garminconnect installée ne permet pas l'envoi direct vers l'appareil."
-        )
+    warnings: list[str] = []
+
+    if replace_workout_id:
+        try:
+            client.delete_workout(replace_workout_id)
+        except Exception as exc:  # l'ancien workout a pu etre supprime a la main
+            warnings.append(f"Ancienne version non supprimée dans Garmin Connect ({exc})")
+
     try:
-        push_method(workout_id)
+        result: dict[str, Any] = client.upload_running_workout(workout)
     except Exception as exc:
-        raise GarminError(f"Echec de l'envoi vers la montre : {exc}") from exc
+        raise GarminError(f"Echec du push de la seance : {exc}") from exc
+
+    workout_id = result.get("workoutId") if isinstance(result, dict) else None
+    if not workout_id:
+        raise GarminError(f"Reponse Garmin sans workoutId : {result!r}")
+
+    scheduled = False
+    if schedule_date is not None:
+        try:
+            client.schedule_workout(int(workout_id), schedule_date.isoformat())
+            scheduled = True
+        except Exception as exc:
+            warnings.append(f"Planification dans le calendrier Garmin impossible ({exc})")
 
     if on_token_refreshed is not None:
-        new_token = client.client.dumps()
-        if new_token and len(new_token) > 512:
-            on_token_refreshed(encrypt(new_token))
+        try:
+            new_token = client.client.dumps()
+            if new_token and len(new_token) > 512:
+                on_token_refreshed(encrypt(new_token))
+        except Exception:
+            pass  # Persistance token best-effort
+
+    return WorkoutExportResult(
+        workout_id=int(workout_id),
+        scheduled=scheduled,
+        warning="; ".join(warnings)[:500] or None,
+    )
 
 
 @dataclass
