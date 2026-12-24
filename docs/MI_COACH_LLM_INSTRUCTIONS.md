@@ -74,6 +74,7 @@ Une description est une suite d'étapes séparées par ` + `. Chaque étape comm
 - Les allures nommées utilisent les réglages du profil de l'athlète au moment de l'import. Si une allure n'est pas configurée, écris-la explicitement (`à 3:51/km`).
 - L'EF utilise la plage EF du profil.
 - Pour forcer une allure précise (ex. allure 10 km pour 35:59 = 3:36/km), écris `à 3:36/km`.
+- Pour changer l'allure d'une zone sur tout le programme (ex. passer le Seuil 60 à 3:45), ne réécris pas les séances : utilise `preview_pace_profile_change` puis `apply_pace_profile_change`. Le profil est mis à jour et toutes les séances futures modifiables suivent.
 
 ### Exemple complet valide
 
