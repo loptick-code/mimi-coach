@@ -35,6 +35,11 @@ from app.models import (
     User,
 )
 from app.services import garmin_data
+from app.services.mcp_coaching import (
+    coaching_guide,
+    connection_instructions,
+    session_templates,
+)
 from app.services.mcp_program_library import (
     MAX_PROGRAM_OPERATIONS,
     ProgramLibraryError,
@@ -571,6 +576,28 @@ def _garmin_tool_definitions() -> list[dict[str, Any]]:
 def _program_library_tool_definitions() -> list[dict[str, Any]]:
     return [
         {
+            "name": "get_coaching_guide",
+            "description": "À appeler en premier : comment fonctionne Mi Coach, méthode des programmes (semaine type, progression, semaines allégées, affûtage), volumes hebdomadaires, consignes des programmes et allures de l'athlète.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": _read_annotations(),
+        },
+        {
+            "name": "get_session_templates",
+            "description": "Séances types des programmes Mi Coach. Sans filtre : catalogue des types de séance. Avec filtre : séances avec étapes aux allures de l'athlète, prêtes pour preview_session_changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "program_id": {"type": "string", "description": "10k, half ou marathon."},
+                    "session_type": {"type": "string", "description": "Texte recherché dans le type ou la description, ex. « VMA », « sortie longue », « allure 10 km », « pyramide »."},
+                    "week": {"type": "integer", "minimum": 1, "description": "Semaine du programme."},
+                    "template_id": {"type": "string", "description": "Séance précise, ex. 10k-w10-s2."},
+                    "include_steps": {"type": "boolean", "description": "Par défaut : étapes incluses si 12 séances au plus."},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _read_annotations(),
+        },
+        {
             "name": "list_programs",
             "description": "Lister les programmes d'entraînement de l'appli (10 km, semi, marathon) : id, nom, distance cible, semaines, séances par semaine, niveau.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -792,7 +819,14 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
 def _required_scope(tool_name: str) -> str:
     if tool_name == "get_my_profile":
         return "profile:read"
-    if tool_name in {"get_my_training_plan", "list_programs", "get_program", "get_program_format_instructions"}:
+    if tool_name in {
+        "get_my_training_plan",
+        "list_programs",
+        "get_program",
+        "get_program_format_instructions",
+        "get_coaching_guide",
+        "get_session_templates",
+    }:
         return "plan:read"
     if tool_name == "get_my_recent_activities":
         return "activity:read"
@@ -1073,6 +1107,23 @@ def _call_tool(
     if name == "get_program_format_instructions":
         return _tool_text(format_instructions())
 
+    if name == "get_coaching_guide":
+        return _tool_text(coaching_guide(_profile_for_user(db, user.id)))
+
+    if name == "get_session_templates":
+        try:
+            templates = session_templates(
+                _profile_for_user(db, user.id),
+                program_id=arguments.get("program_id"),
+                session_type=arguments.get("session_type"),
+                template_id=arguments.get("template_id"),
+                week=arguments.get("week"),
+                include_steps=arguments.get("include_steps"),
+            )
+        except ProgramLibraryError as exc:
+            raise ValueError(str(exc)) from exc
+        return _tool_text(templates)
+
     if name == "preview_session_changes":
         plan = build_change_plan(db, user, arguments.get("operations"))
         return _tool_text(_store_session_proposal(db, user, plan))
@@ -1324,7 +1375,7 @@ async def mcp_endpoint(request: Request, db: DBSession = Depends(get_session)):
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": MCP_SERVER_NAME, "version": MCP_SERVER_VERSION},
-                "instructions": "Les écritures passent par un aperçu puis une confirmation explicite.",
+                "instructions": connection_instructions(),
             },
         )
     if method in {"notifications/initialized", "notifications/cancelled"}:

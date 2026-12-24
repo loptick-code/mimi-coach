@@ -18,6 +18,7 @@ from sqlmodel import Session as DBSession
 from sqlmodel import select
 
 from app.models import Session, StepType, TrainingProfile, User
+from app.services.pace_profile import profile_paces
 from app.services.training_paces import (
     PACE_LABELS,
     PACE_REFERENCE_PROFILE,
@@ -224,7 +225,9 @@ def resolve_paces(
             raise ProgramLibraryError("Le profil n'a pas de plage EF : donne target_pace ou utilise pace_mode=reference")
         ef_fast, ef_slow = profile.ef_fast_sec_per_km, profile.ef_slow_sec_per_km
         targets = calculate_pace_targets(program_id, ef_fast, ef_slow)
-        targets.update({key: value for key, value in _json_dict(profile.pace_targets_json).items() if key in targets})
+        # Même source que la propagation des allures (pace_profile) : les
+        # zones personnalisées du profil priment sur le calcul depuis l'EF.
+        targets.update({key: value for key, value in profile_paces(profile).items() if key in targets})
         explanation = (
             "Allures du profil de l'athlète : EF du profil, allures personnalisées du profil, "
             "sinon allures de référence × (milieu EF profil / 4:54)."
