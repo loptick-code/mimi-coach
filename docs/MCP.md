@@ -31,6 +31,8 @@ Tous les tokens peuvent utiliser :
 - `get_my_profile`, pour lire le profil, les allures et le plan actif ;
 - `get_my_training_plan`, pour lire les séances, les étapes, les ressentis et les informations Garmin disponibles ;
 - `get_my_recent_activities`, pour lire les séances passées et les données réellement enregistrées afin d'adapter le coaching ;
+- `get_coaching_guide`, à appeler en premier : fonctionnement de Mi Coach, méthode des programmes (semaine type, progression, semaines allégées, affûtage), volumes hebdomadaires et allures de l'athlète ;
+- `get_session_templates`, pour le catalogue des séances types des programmes, avec leurs étapes aux allures de l'athlète, prêtes pour `preview_session_changes` ;
 - `list_programs`, pour lister les programmes de l'appli (10 km, semi, marathon) avec distance, semaines, séances par semaine et niveau ;
 - `get_program`, pour lire un programme semaine par semaine, avec les étapes au format de `get_my_training_plan` et le calcul des allures (`target_pace`/`target_time`, profil ou référence) ;
 - `get_program_format_instructions`, pour obtenir la spécification et un exemple valide du Markdown attendu par `preview_program_change`.
@@ -106,3 +108,7 @@ Les tokens manuels sont limités à la lecture. Ils ne peuvent pas modifier le p
 ## Permissions des outils
 
 Les outils de lecture déclarent explicitement qu'ils sont non destructifs et idempotents. Cela permet aux clients comme Claude de mieux distinguer la lecture d'une modification. Les outils d'écriture restent marqués comme destructifs et doivent conserver une confirmation explicite.
+
+## Contexte donné à l'IA
+
+À l'initialisation, le serveur envoie dans `instructions` la section `INSTRUCTIONS` de `docs/MI_COACH_MCP_GUIDE.md` : rôle de coach, démarrage conseillé et règles (aperçu puis confirmation, profil source des allures, unités, séances protégées). Le guide complet est renvoyé par `get_coaching_guide`. Pour faire évoluer ce que l'IA sait de Mi Coach, il suffit de modifier ce fichier.

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Iterable, Optional
@@ -131,6 +131,16 @@ def _target_key(text: str) -> Optional[str]:
     return None
 
 
+# Libellés d'étape = noms des zones du profil : la propagation des allures du
+# profil (pace_profile) retrouve la zone d'une étape par son libellé.
+_KEY_LABELS = {
+    "s60": "Seuil 60", "s30": "Seuil 30", "vma": "VMA", "tempo": "Tempo",
+    "sweet_spot": "Sweet spot", "aerobic": "Aérobie", "race_10k": "Allure 10 km",
+    "race_half": "Allure semi", "race_marathon": "Allure marathon",
+}
+_WORK_KEYS = set(_KEY_LABELS)
+
+
 def _step_from_segment(segment: str) -> Optional[PlanStep]:
     match = _DURATION_RE.search(segment)
     if not match:
@@ -150,7 +160,7 @@ def _step_from_segment(segment: str) -> Optional[PlanStep]:
         step_type = "other"
     elif key in {"tempo", "s60", "s30", "vma", "sweet_spot", "aerobic", "race_10k", "race_half", "race_marathon"}:
         step_type = "interval"
-    elif re.search(r"\b(?:recup|lente?|repos)\b", normalized):
+    elif re.search(r"\b(?:recup|lent(?:e|es|s)?|repos)\b", normalized):
         key, step_type = None, "recovery"
     elif re.search(r"\b(?:rapide|sprint|libre|lignes droites|sensations)\b", normalized):
         key, step_type = None, "interval"
@@ -160,11 +170,7 @@ def _step_from_segment(segment: str) -> Optional[PlanStep]:
     if key == "ef":
         label = "EF"
     elif key:
-        label = {
-            "s60": "Seuil 60", "s30": "Seuil 30", "vma": "VMA", "tempo": "Tempo",
-            "sweet_spot": "Sweet spot", "aerobic": "Aérobie", "race_10k": "Allure 10 km",
-            "race_half": "Allure semi", "race_marathon": "Allure marathon",
-        }.get(key, label)
+        label = _KEY_LABELS.get(key, label)
     elif step_type == "recovery":
         label = "Récupération"
     elif re.search(r"\b(?:rapide|sprint|sensations|lignes droites|effort libre)\b", normalized):
@@ -181,6 +187,9 @@ def _step_from_segment(segment: str) -> Optional[PlanStep]:
 
 
 def _split_top_level(text: str) -> list[str]:
+    # « puis 3 min. Terminer par 10 min EF » : une nouvelle phrase est une
+    # nouvelle étape (les décimales des sources utilisent la virgule).
+    text = re.sub(r"\.\s+(?=[A-ZÀ-Ý])", " + ", text)
     text = re.sub(r"\b(?:puis|ensuite|et ensuite)\b", "+", text, flags=re.IGNORECASE)
     text = re.sub(r"\bet\s+(?=\d)", "+", text, flags=re.IGNORECASE)
     result: list[str] = []
@@ -244,7 +253,9 @@ def _body_after_summary(body: str) -> str:
     )
     if match:
         return body[match.end():].strip()
-    summary = re.match(r"^[^.]+\bkm\s*[,.:]\s*", body, re.IGNORECASE)
+    # Non gourmand : sinon « 1 h, 12,46 km, entièrement en EF à 4:34-5:04/km. »
+    # était consommé jusqu'au « /km. » final et la séance perdait son contenu.
+    summary = re.match(r"^[^.]+?\bkm\s*[,.:]\s*", body, re.IGNORECASE)
     if summary:
         return body[summary.end():].strip()
     return body.strip()
@@ -317,6 +328,96 @@ def _easy_workout(week: int, number: int, minutes: int, name: str = "Endurance f
     )
 
 
+_SPRINT_SERIES_RE = re.compile(
+    r"(\d+)\s+séries?\s+de\s+sprints?\s+de\s+(?P<efforts>\d+\s*s(?:\s*(?:,|et)\s*\d+\s*s)*)"
+    r"\s*,\s*avec\s+(?:récupérations?\s+lentes?\s+d.environ\s+)?(?P<recovery>\d+)\s*min[^;]*",
+    re.IGNORECASE,
+)
+
+
+def _parse_with_sprint_series(body: str) -> list[PlanStep]:
+    """« 2 séries de sprints de 35 s, 25 s et 15 s, avec 3 min lentes après chaque effort ».
+
+    Devient 2 x (35 s sprint + 3 min récup + 25 s sprint + 3 min récup + 15 s sprint + 3 min récup).
+    """
+    match = _SPRINT_SERIES_RE.search(body)
+    if match is None:
+        return _parse_sequence(body)
+    recovery = int(match.group("recovery")) * 60
+    children: list[PlanStep] = []
+    for seconds in re.findall(r"(\d+)\s*s", match.group("efforts")):
+        children.append(PlanStep(label="Sprint", step_type="interval", duration_seconds=int(seconds)))
+        children.append(PlanStep(label="Récupération", step_type="recovery", duration_seconds=recovery))
+    block = PlanStep(label="Sprints", step_type="interval", repeat_count=int(match.group(1)), children=children)
+    before = _parse_sequence(body[: match.start()].strip(" ,;+"))
+    after = _parse_sequence(body[match.end():].strip(" ,;+"))
+    return [*before, block, *after]
+
+
+def _race_key(race_distance_m: float) -> str:
+    if race_distance_m >= 40_000:
+        return "race_marathon"
+    if race_distance_m >= 20_000:
+        return "race_half"
+    return "race_10k"
+
+
+def _with_key(step: PlanStep, key: str) -> PlanStep:
+    return replace(step, target_key=key, label=_KEY_LABELS[key], step_type="interval")
+
+
+def _resolve_work_steps(steps: list[PlanStep], race_distance_m: float, session_text: str) -> list[PlanStep]:
+    """Complète les étapes de travail décrites de façon elliptique.
+
+    - « une pyramide à 3:22/km : 3 min + 2 min lentes, 5 min + … » : les blocs
+      sans allure qui suivent un bloc de travail reprennent son allure ;
+    - « 10 min à 3:22/km » dans une séance « allure 10 km » : une allure source
+      égale à l'allure de course de référence reçoit la zone allure de course,
+      pour suivre ensuite les allures du profil.
+    """
+    race_key = _race_key(race_distance_m)
+    mentions_race_pace = "allure" in _norm(session_text) and (
+        "10 km" in session_text or "semi" in _norm(session_text) or "marathon" in _norm(session_text)
+    )
+    result: list[PlanStep] = []
+    last_work: Optional[PlanStep] = None
+    for step in steps:
+        if step.children:
+            children = _resolve_work_steps(step.children, race_distance_m, session_text)
+            result.append(replace(step, children=children))
+            last_work = next((child for child in children if child.target_key in _WORK_KEYS), last_work)
+            continue
+        if step.target_key is None and step.source_pace_fast is not None and step.step_type != "recovery":
+            pace = step.source_pace_fast
+            if step.source_pace_slow in (None, pace):
+                # Seule l'allure de course est reconnue ainsi : une égalité
+                # fortuite avec une autre zone (ex. bloc progressif d'une
+                # sortie longue) ne doit pas changer la nature du bloc.
+                if mentions_race_pace and PACE_REFERENCE_PROFILE.get(race_key) == pace:
+                    step = _with_key(step, race_key)
+        elif (
+            step.target_key is None
+            and step.source_pace_fast is None
+            and step.step_type == "other"
+            and step.label == "Course"
+            and last_work is not None
+        ):
+            step = replace(
+                step,
+                target_key=last_work.target_key,
+                source_pace_fast=last_work.source_pace_fast,
+                source_pace_slow=last_work.source_pace_slow,
+                label=last_work.label,
+                step_type="interval",
+            )
+        if step.target_key in _WORK_KEYS or (step.target_key is None and step.source_pace_fast is not None and step.step_type != "recovery"):
+            last_work = step
+        elif step.target_key == "ef":
+            last_work = None
+        result.append(step)
+    return result
+
+
 def _source_workout(week: int, number: int, title: str, body: str, race_distance_m: float) -> PlanWorkout:
     duration_min, distance_km, source_difficulty = _summary_metadata(body)
     workout_body = _body_after_summary(body)
@@ -344,7 +445,7 @@ def _source_workout(week: int, number: int, title: str, body: str, race_distance
         # ce cas, car les séances d'intervalles commencent souvent par un bloc EF.
         steps = [PlanStep(label="EF", duration_seconds=duration_min * 60, target_key="ef", step_type="other")]
     else:
-        steps = _parse_sequence(workout_body)
+        steps = _resolve_work_steps(_parse_with_sprint_series(workout_body), race_distance_m, f"{title} {workout_body}")
         if not steps:
             duration = duration_min * 60 if duration_min else None
             steps = [PlanStep(label=title, duration_seconds=duration, step_type="other")]
