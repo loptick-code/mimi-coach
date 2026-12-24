@@ -6,6 +6,7 @@ import copy
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from sqlmodel import Session as DBSession
@@ -26,6 +27,118 @@ from app.services.workout_builder import estimate_duration_and_distance
 
 MAX_OPERATIONS = 20
 MAX_STEPS_PER_SESSION = 60
+# Champs modifiables par une opération update. Les estimations sont
+# recalculées depuis les étapes, mais peuvent aussi être forcées.
+UPDATE_FIELDS = {
+    "date",
+    "name",
+    "description",
+    "difficulty",
+    "steps",
+    "pace_updates",
+    "estimated_duration_min",
+    "estimated_distance_km",
+}
+CREATE_FIELDS = {
+    "date",
+    "name",
+    "description",
+    "difficulty",
+    "steps",
+    "estimated_duration_min",
+    "estimated_distance_km",
+}
+
+_STEP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Étape à plat. Un groupe répété est une étape kind=repeat avec repeat_count ; ses enfants "
+        "suivent et pointent vers lui avec parent_repeat_index (index 0-based du groupe dans cette même liste)."
+    ),
+    "properties": {
+        "kind": {"type": "string", "enum": ["step", "repeat"], "default": "step"},
+        "type": {
+            "type": "string",
+            "enum": [item.value for item in StepType],
+            "default": "other",
+            "description": "Nature de l'étape. EF et course continue : other.",
+        },
+        "label": {"type": "string", "maxLength": 120, "description": "Ex. EF, Seuil 60, VMA, Récupération, Allure 10 km."},
+        "duration_type": {
+            "type": "string",
+            "enum": [item.value for item in DurationType],
+            "default": "time",
+            "description": "time : duration_value en secondes. distance : duration_value en mètres. lap_button : jusqu'à l'appui sur le bouton tour. Pour kind=repeat, laisser time et duration_value null.",
+        },
+        "duration_value": {"type": ["number", "null"], "minimum": 0},
+        "target_type": {"type": "string", "enum": [item.value for item in TargetType], "default": "no_target"},
+        "target_low": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "description": "Borne lente en m/s pour target_type=pace (1000 / secondes par km). Interdit avec no_target.",
+        },
+        "target_high": {
+            "type": ["number", "null"],
+            "minimum": 0,
+            "description": "Borne rapide en m/s pour target_type=pace. Pour une allure unique, target_low = target_high.",
+        },
+        "repeat_count": {"type": ["integer", "null"], "minimum": 2, "maximum": 100, "description": "Obligatoire et réservé à kind=repeat."},
+        "parent_repeat_index": {"type": ["integer", "null"], "minimum": 0},
+        "notes": {"type": ["string", "null"], "maxLength": 500},
+    },
+    "additionalProperties": False,
+}
+
+OPERATION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Une opération. Le champ discriminant s'appelle action (pas op). "
+        "create : date + name obligatoires. update : session_id + au moins un champ. "
+        "move : session_id + date. delete : session_id. "
+        "Les séances validées, avec ressenti, envoyées à Garmin ou liées à une activité réelle sont protégées. "
+        "Une séance non réalisée reste modifiable même si sa date est passée ; seule une nouvelle date ne peut pas être dans le passé."
+    ),
+    "required": ["action"],
+    "properties": {
+        "action": {"type": "string", "enum": ["create", "update", "move", "delete"]},
+        "session_id": {"type": "integer", "description": "Obligatoire pour update, move et delete."},
+        "date": {"type": "string", "format": "date", "description": "Date ISO AAAA-MM-JJ."},
+        "name": {"type": "string", "maxLength": 100},
+        "description": {"type": "string", "maxLength": 2000},
+        "difficulty": {"type": "integer", "minimum": 1, "maximum": 4},
+        "steps": {
+            "type": "array",
+            "maxItems": MAX_STEPS_PER_SESSION,
+            "items": _STEP_SCHEMA,
+            "description": "Remplace toutes les étapes de la séance. La durée et la distance estimées sont recalculées.",
+        },
+        "pace_updates": {
+            "type": "array",
+            "description": "update uniquement : changer la cible d'étapes existantes sans recréer la séance.",
+            "items": {
+                "type": "object",
+                "required": ["step_id", "target_low", "target_high"],
+                "properties": {
+                    "step_id": {"type": "integer"},
+                    "target_low": {"type": "number", "minimum": 0},
+                    "target_high": {"type": "number", "minimum": 0},
+                },
+                "additionalProperties": False,
+            },
+        },
+        "estimated_duration_min": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Facultatif : force la durée estimée. Sinon recalculée depuis les étapes.",
+        },
+        "estimated_distance_km": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Facultatif : force la distance estimée. Sinon recalculée depuis les étapes.",
+        },
+    },
+    "additionalProperties": False,
+}
 
 
 class SessionChangeError(ValueError):
@@ -55,8 +168,9 @@ def _editable_session(db: DBSession, user: User, session_id: Any) -> Session:
     ).first()
     if session is None:
         raise SessionChangeError(f"Séance introuvable : {session_id}")
-    if session.date < date.today():
-        raise SessionChangeError(f"La séance {session_id} est passée et reste protégée")
+    # La date seule ne protège pas une séance : l'athlète suit l'ordre des
+    # séances, pas leur calendrier. Seules les séances réalisées, validées ou
+    # envoyées à Garmin sont verrouillées.
     if session.validated_at is not None or session.feedback is not None:
         raise SessionChangeError(f"La séance {session_id} est validée et reste protégée")
     if session.pushed_at is not None or session.garmin_workout_id is not None:
@@ -145,6 +259,41 @@ def _validate_steps(raw_steps: Any) -> list[dict[str, Any]]:
     return steps
 
 
+def _estimate_field(raw: dict[str, Any], field: str) -> int | float | None:
+    if field not in raw or raw[field] is None:
+        return None
+    value = raw[field]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise SessionChangeError(f"{field} doit être un nombre positif")
+    return int(round(value)) if field == "estimated_duration_min" else round(float(value), 1)
+
+
+def estimate_from_step_dicts(steps: list[dict[str, Any]]) -> tuple[int, float]:
+    """Estime durée (min) et distance (km) depuis des étapes à plat validées.
+
+    Utilise exactement le même calcul que les séances en base, avec des
+    objets transitoires : aucune ligne n'est créée.
+    """
+    transient = []
+    for index, raw in enumerate(steps):
+        parent_index = raw.get("parent_repeat_index")
+        transient.append(
+            SimpleNamespace(
+                id=index + 1,
+                order=index + 1,
+                kind=raw.get("kind", "step"),
+                repeat_count=raw.get("repeat_count"),
+                parent_repeat_id=parent_index + 1 if parent_index is not None else None,
+                duration_type=DurationType(raw.get("duration_type", "time")),
+                duration_value=raw.get("duration_value"),
+                target_type=TargetType(raw.get("target_type", "no_target")),
+                target_low=raw.get("target_low"),
+                target_high=raw.get("target_high"),
+            )
+        )
+    return estimate_duration_and_distance(transient)
+
+
 def _validate_pace_updates(db: DBSession, session: Session, raw_updates: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_updates, list) or len(raw_updates) > MAX_STEPS_PER_SESSION:
         raise SessionChangeError("pace_updates doit être une liste valide")
@@ -200,6 +349,18 @@ def _session_snapshot(session: Session) -> dict[str, Any]:
     }
 
 
+def _snapshot_steps_as_dicts(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convertit des étapes snapshot (parent_repeat_id) en étapes à plat (parent_repeat_index)."""
+    index_by_id = {step.get("id"): index for index, step in enumerate(steps) if step.get("id") is not None}
+    result = []
+    for step in steps:
+        item = dict(step)
+        if "parent_repeat_index" not in item:
+            item["parent_repeat_index"] = index_by_id.get(step.get("parent_repeat_id"))
+        result.append(item)
+    return result
+
+
 def _new_session_snapshot(operation: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": None,
@@ -207,13 +368,21 @@ def _new_session_snapshot(operation: dict[str, Any]) -> dict[str, Any]:
         "name": operation["name"],
         "description": operation.get("description"),
         "difficulty": operation.get("difficulty", 1),
+        "estimated_duration_min": operation["estimated_duration_min"],
+        "estimated_distance_km": operation["estimated_distance_km"],
         "steps": operation.get("steps", []),
     }
 
 
-def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChangePlan:
-    if not isinstance(operations, list) or not operations or len(operations) > MAX_OPERATIONS:
-        raise SessionChangeError(f"operations doit contenir entre 1 et {MAX_OPERATIONS} opérations")
+def build_change_plan(
+    db: DBSession,
+    user: User,
+    operations: Any,
+    *,
+    max_operations: int = MAX_OPERATIONS,
+) -> SessionChangePlan:
+    if not isinstance(operations, list) or not operations or len(operations) > max_operations:
+        raise SessionChangeError(f"operations doit contenir entre 1 et {max_operations} opérations")
     normalized: list[dict[str, Any]] = []
     preview_operations: list[dict[str, Any]] = []
     touched_ids: set[int] = set()
@@ -226,6 +395,9 @@ def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChan
         if action == "create":
             if "date" not in raw or not raw.get("name"):
                 raise SessionChangeError(f"operations[{index}] create exige date et name")
+            unknown = set(raw) - CREATE_FIELDS - {"action"}
+            if unknown:
+                raise SessionChangeError(f"Champs create inconnus : {', '.join(sorted(unknown))}")
             operation = {
                 "action": "create",
                 "date": _parse_date(raw["date"]),
@@ -242,6 +414,11 @@ def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChan
                 raise SessionChangeError("difficulty doit être compris entre 1 et 4")
             if operation["date"] < date.today():
                 raise SessionChangeError("Une séance ne peut pas être créée dans le passé")
+            estimated_duration, estimated_distance = estimate_from_step_dicts(operation["steps"])
+            forced_duration = _estimate_field(raw, "estimated_duration_min")
+            forced_distance = _estimate_field(raw, "estimated_distance_km")
+            operation["estimated_duration_min"] = forced_duration if forced_duration is not None else estimated_duration
+            operation["estimated_distance_km"] = forced_distance if forced_distance is not None else estimated_distance
             normalized.append(operation)
             preview_operations.append({"action": "create", "before": None, "after": _new_session_snapshot(operation)})
             continue
@@ -262,7 +439,7 @@ def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChan
                 raise SessionChangeError("move exige date")
             operation["date"] = _parse_date(raw["date"])
         else:
-            allowed = {"date", "name", "description", "difficulty", "steps", "pace_updates"}
+            allowed = UPDATE_FIELDS
             unknown = set(raw) - allowed - {"action", "session_id"}
             if unknown:
                 raise SessionChangeError(f"Champs update inconnus : {', '.join(sorted(unknown))}")
@@ -285,8 +462,13 @@ def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChan
                 operation["steps"] = _validate_steps(raw["steps"])
             if "pace_updates" in raw:
                 operation["pace_updates"] = _validate_pace_updates(db, session, raw["pace_updates"])
-        if operation.get("date", session.date) < date.today():
-            raise SessionChangeError("Une séance modifiée ne peut pas être déplacée dans le passé")
+            for field in ("estimated_duration_min", "estimated_distance_km"):
+                forced = _estimate_field(raw, field)
+                if forced is not None:
+                    operation[field] = forced
+        new_date = operation.get("date")
+        if new_date is not None and new_date != session.date and new_date < date.today():
+            raise SessionChangeError("Une séance ne peut pas être déplacée à une date passée")
         after = copy.deepcopy(before)
         for field in ("date", "name", "description", "difficulty"):
             if field in operation:
@@ -297,7 +479,20 @@ def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChan
             for pace_update in operation["pace_updates"]:
                 for step in after["steps"]:
                     if step.get("id") == pace_update["step_id"]:
-                        step.update({"target_low": pace_update["target_low"], "target_high": pace_update["target_high"]})
+                        step.update({
+                            "target_type": TargetType.pace.value,
+                            "target_low": pace_update["target_low"],
+                            "target_high": pace_update["target_high"],
+                        })
+        if "steps" in operation or "pace_updates" in operation:
+            estimated_duration, estimated_distance = estimate_from_step_dicts(
+                _snapshot_steps_as_dicts(after["steps"])
+            )
+            operation.setdefault("estimated_duration_min", estimated_duration)
+            operation.setdefault("estimated_distance_km", estimated_distance)
+        for field in ("estimated_duration_min", "estimated_distance_km"):
+            if field in operation:
+                after[field] = operation[field]
         normalized.append(operation)
         preview_operations.append({"action": action, "before": before, "after": after})
 
@@ -337,11 +532,21 @@ def build_change_plan(db: DBSession, user: User, operations: Any) -> SessionChan
 
 
 def _replace_steps(db: DBSession, session: Session, steps: list[dict[str, Any]]) -> list[Step]:
-    existing_ids = [step.id for step in session.steps if step.id is not None]
+    existing_ids = [
+        step_id
+        for step_id in db.exec(select(Step.id).where(Step.session_id == session.id)).all()
+        if step_id is not None
+    ]
     if existing_ids:
         db.exec(update(Step).where(Step.id.in_(existing_ids)).values(parent_repeat_id=None))
         db.exec(delete(Step).where(Step.id.in_(existing_ids)))
         db.flush()
+    # Le DELETE en masse marque les anciennes étapes comme supprimées, mais la
+    # collection session.steps déjà chargée les référence encore. Sans cette
+    # expiration, le prochain db.add(session) cascade vers ces objets et lève
+    # « Instance <Step> has been deleted » : c'était l'erreur interne
+    # d'apply_session_changes dès qu'une opération remplaçait des étapes.
+    db.expire(session, ["steps"])
     created: list[Step] = []
     parent_ids: dict[int, int] = {}
     for index, raw in enumerate(steps):
@@ -384,7 +589,9 @@ def apply_change_plan(db: DBSession, user: User, plan: SessionChangePlan) -> lis
             db.add(session)
             db.flush()
             steps = _replace_steps(db, session, operation["steps"])
-            session.estimated_duration_min, session.estimated_distance_km = estimate_duration_and_distance(steps)
+            estimated_duration, estimated_distance = estimate_duration_and_distance(steps)
+            session.estimated_duration_min = operation.get("estimated_duration_min", estimated_duration)
+            session.estimated_distance_km = operation.get("estimated_distance_km", estimated_distance)
             db.add(session)
             created.append({"id": session.id, "date": session.date, "name": session.name})
             continue
@@ -403,8 +610,7 @@ def apply_change_plan(db: DBSession, user: User, plan: SessionChangePlan) -> lis
         if "difficulty" in operation:
             session.difficulty = operation["difficulty"]
         if "steps" in operation:
-            steps = _replace_steps(db, session, operation["steps"])
-            session.estimated_duration_min, session.estimated_distance_km = estimate_duration_and_distance(steps)
+            _replace_steps(db, session, operation["steps"])
         if "pace_updates" in operation:
             step_ids = {item["step_id"] for item in operation["pace_updates"]}
             for step in db.exec(select(Step).where(Step.id.in_(step_ids))).all():
@@ -413,6 +619,16 @@ def apply_change_plan(db: DBSession, user: User, plan: SessionChangePlan) -> lis
                 step.target_low = update_item["target_low"]
                 step.target_high = update_item["target_high"]
                 db.add(step)
+        if "steps" in operation or "pace_updates" in operation:
+            db.flush()
+            current_steps = db.exec(select(Step).where(Step.session_id == session.id)).all()
+            estimated_duration, estimated_distance = estimate_duration_and_distance(list(current_steps))
+            session.estimated_duration_min = estimated_duration
+            session.estimated_distance_km = estimated_distance
+        if "estimated_duration_min" in operation:
+            session.estimated_duration_min = operation["estimated_duration_min"]
+        if "estimated_distance_km" in operation:
+            session.estimated_distance_km = operation["estimated_distance_km"]
         session.updated_at = datetime.now(timezone.utc)
         db.add(session)
 

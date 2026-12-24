@@ -30,7 +30,10 @@ Tous les tokens peuvent utiliser :
 
 - `get_my_profile`, pour lire le profil, les allures et le plan actif ;
 - `get_my_training_plan`, pour lire les séances, les étapes, les ressentis et les informations Garmin disponibles ;
-- `get_my_recent_activities`, pour lire les séances passées et les données réellement enregistrées afin d'adapter le coaching.
+- `get_my_recent_activities`, pour lire les séances passées et les données réellement enregistrées afin d'adapter le coaching ;
+- `list_programs`, pour lister les programmes de l'appli (10 km, semi, marathon) avec distance, semaines, séances par semaine et niveau ;
+- `get_program`, pour lire un programme semaine par semaine, avec les étapes au format de `get_my_training_plan` et le calcul des allures (`target_pace`/`target_time`, profil ou référence) ;
+- `get_program_format_instructions`, pour obtenir la spécification et un exemple valide du Markdown attendu par `preview_program_change`.
 
 Un token qui possède `garmin:read` peut aussi lire Garmin Connect, en réutilisant le compte Garmin déjà connecté dans Mi Coach (aucun nouvel identifiant Garmin n'est demandé) :
 
@@ -48,15 +51,16 @@ Un token OAuth qui possède `plan:write` peut aussi utiliser :
 
 - `preview_program_change`, pour valider un fichier Markdown et créer une proposition ;
 - `apply_program_change`, pour appliquer une proposition après confirmation explicite ;
-- `preview_session_changes`, pour créer, modifier, déplacer ou supprimer plusieurs séances futures ;
-- `apply_session_changes`, pour appliquer ces opérations après confirmation explicite.
+- `preview_session_changes`, pour créer, modifier, déplacer ou supprimer plusieurs séances (schéma complet des opérations dans la définition de l'outil) ;
+- `preview_apply_program`, pour appliquer les semaines `from_week` à `to_week` d'un programme à la place d'une plage de séances (ids ou dates), calées sur une date de course ou de début ;
+- `apply_session_changes`, pour appliquer ces opérations après confirmation explicite (les propositions de `preview_apply_program` sont aussi acceptées par `apply_program_change`).
 
 Les opérations individuelles acceptées sont :
 
 - `create`, créer une séance future avec ses étapes ;
-- `update`, modifier la date, le nom, la description, la difficulté, les étapes ou les cibles d'allure ;
-- `move`, déplacer une séance future à une autre date ;
-- `delete`, supprimer une séance future.
+- `update`, modifier la date, le nom, la description, la difficulté, les étapes ou les cibles d'allure ; la durée et la distance estimées sont recalculées (ou forcées avec `estimated_duration_min` / `estimated_distance_km`) ;
+- `move`, déplacer une séance à une autre date (pas dans le passé) ;
+- `delete`, supprimer une séance.
 
 ## Écriture sécurisée
 
@@ -70,7 +74,7 @@ Une modification ne se fait jamais en un seul appel :
 6. Mi Coach vérifie que le programme n'a pas changé depuis l'aperçu ;
 7. Mi Coach applique exactement la proposition, ou refuse si elle a expiré ou est devenue obsolète.
 
-Les séances passées, validées, réalisées ou envoyées vers Garmin restent protégées. Les séances futures non validées peuvent être créées, modifiées, déplacées ou supprimées uniquement via une proposition confirmée. Une proposition est limitée à 20 opérations et expire après dix minutes.
+Les séances validées, avec ressenti, réalisées ou envoyées vers Garmin restent protégées. Les autres séances, même à une date passée, peuvent être modifiées, déplacées ou supprimées uniquement via une proposition confirmée. Une proposition `preview_session_changes` est limitée à 20 opérations (120 pour `preview_apply_program`) et expire après dix minutes. Les erreurs métier sont renvoyées dans un résultat `isError` ; seul un jeton absent, expiré ou révoqué renvoie une erreur 401.
 
 ## Token manuel de lecture
 
@@ -88,7 +92,7 @@ Les tokens manuels sont limités à la lecture. Ils ne peuvent pas modifier le p
 
 - Chaque token est associé à un seul compte Mi Coach.
 - Les tokens sont stockés uniquement sous forme de hash.
-- Les tokens OAuth expirent après une heure.
+- Les tokens d'accès OAuth expirent après 24 heures et sont renouvelés automatiquement avec un refresh token (rotation à chaque usage, validité 90 jours). Révoquer un token OAuth révoque aussi ses refresh tokens.
 - Les codes d'autorisation expirent après cinq minutes et ne peuvent être utilisés qu'une fois.
 - Les propositions de modification expirent après dix minutes.
 - Les requêtes navigateur cross-origin sont rejetées par le serveur MCP.
