@@ -160,6 +160,27 @@ class MCPToken(SQLModel, table=True):
     expires_at: Optional[_dt.datetime] = Field(default=None, index=True)
 
 
+class MCPRefreshToken(SQLModel, table=True):
+    """Jeton de renouvellement OAuth d'un assistant MCP.
+
+    Permet au client de renouveler son jeton d'accès sans redemander la
+    connexion à l'athlète. Rotation à chaque usage, valeur en clair jamais
+    stockée. Révoqué avec les jetons d'accès du même client.
+    """
+
+    __tablename__ = "mcp_refresh_token"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: int = Field(foreign_key="user.id", index=True)
+    client_id: str = Field(index=True)
+    token_hash: str = Field(unique=True, index=True)
+    scope: str = Field(default="")
+    created_at: _dt.datetime = Field(default_factory=_utc_now)
+    expires_at: _dt.datetime = Field(index=True)
+    rotated_at: Optional[_dt.datetime] = Field(default=None)
+    revoked_at: Optional[_dt.datetime] = Field(default=None)
+
+
 class MCPClient(SQLModel, table=True):
     """Client OAuth public enregistré par un assistant MCP."""
 

@@ -28,13 +28,25 @@ from app.models import (
     MCPAuthorizationCode,
     MCPChangeProposal,
     MCPClient,
+    MCPRefreshToken,
     MCPToken,
     Session as TrainingSession,
     TrainingPlanState,
     User,
 )
 from app.services import garmin_data
+from app.services.mcp_program_library import (
+    MAX_PROGRAM_OPERATIONS,
+    ProgramLibraryError,
+    build_program_operations,
+    format_instructions,
+    get_program,
+    list_programs,
+    resolve_program_id,
+)
 from app.services.mcp_session_changes import (
+    MAX_OPERATIONS,
+    OPERATION_SCHEMA,
     SessionChangeError,
     apply_change_plan,
     build_change_plan,
@@ -67,7 +79,13 @@ GARMIN_TOOLS = {
 _MAX_TOKENS_PER_USER = 10
 _MAX_SESSIONS = 200
 _AUTH_CODE_TTL = timedelta(minutes=5)
-_ACCESS_TOKEN_TTL = timedelta(hours=1)
+_ACCESS_TOKEN_TTL = timedelta(hours=24)
+_REFRESH_TOKEN_TTL = timedelta(days=90)
+# Fenêtre pendant laquelle un refresh token déjà utilisé reste accepté, pour
+# tolérer deux renouvellements simultanés du même client.
+_REFRESH_REUSE_GRACE = timedelta(minutes=2)
+# Scopes standards demandés par certains clients ; acceptés et ignorés.
+_IGNORED_SCOPES = {"offline_access", "openid"}
 _PROPOSAL_TTL = timedelta(minutes=10)
 
 
@@ -80,6 +98,11 @@ class MCPAuthContext:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Les colonnes datetime sans fuseau reviennent naïves : elles sont en UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _hash_token(token: str) -> str:
@@ -124,11 +147,14 @@ def _token_from_request(request: Request, db: DBSession) -> MCPAuthContext | Non
     if record is None or record.revoked_at is not None:
         return None
     now = _utc_now()
-    if record.expires_at is not None and record.expires_at <= now:
+    if record.expires_at is not None and _as_utc(record.expires_at) <= now:
         return None
-    record.last_used_at = now
-    db.add(record)
-    db.commit()
+    # Écriture limitée à une fois par minute : inutile de verrouiller la
+    # ligne du jeton à chaque appel d'outil.
+    if record.last_used_at is None or now - _as_utc(record.last_used_at) > timedelta(minutes=1):
+        record.last_used_at = now
+        db.add(record)
+        db.commit()
     return MCPAuthContext(
         user_id=record.user_id,
         scopes=frozenset((record.scope or "").split()),
@@ -136,7 +162,15 @@ def _token_from_request(request: Request, db: DBSession) -> MCPAuthContext | Non
     )
 
 
-def _unauthorized() -> JSONResponse:
+def _unauthorized(request: Request, *, invalid: bool) -> JSONResponse:
+    """401 uniquement si le jeton manque ou est invalide/expiré.
+
+    C'est le seul signal qui doit déclencher une reconnexion côté client :
+    les erreurs métier des outils sont renvoyées dans un résultat isError.
+    """
+    challenge = f'Bearer resource_metadata="{_base_url(request)}/.well-known/oauth-protected-resource"'
+    if invalid:
+        challenge += ', error="invalid_token", error_description="Jeton absent, expiré ou révoqué"'
     return JSONResponse(
         {
             "jsonrpc": "2.0",
@@ -144,8 +178,13 @@ def _unauthorized() -> JSONResponse:
             "id": None,
         },
         status_code=401,
-        headers={"WWW-Authenticate": "Bearer", **_mcp_headers()},
+        headers={"WWW-Authenticate": challenge, **_mcp_headers()},
     )
+
+
+def _tool_error(message: str) -> dict[str, Any]:
+    """Erreur d'exécution d'outil (spécification MCP) : pas une erreur d'authentification."""
+    return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
 def _rpc_error(request_id: Any, code: int, message: str) -> JSONResponse:
@@ -524,6 +563,82 @@ def _garmin_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
+def _program_library_tool_definitions() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "list_programs",
+            "description": "Lister les programmes d'entraînement de l'appli (10 km, semi, marathon) : id, nom, distance cible, semaines, séances par semaine, niveau.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": _read_annotations(),
+        },
+        {
+            "name": "get_program",
+            "description": "Lire un programme semaine par semaine et séance par séance, avec les étapes au même format que get_my_training_plan (cibles en m/s) et l'explication du calcul des allures.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["program_id"],
+                "properties": {
+                    "program_id": {"type": "string", "description": "Id renvoyé par list_programs : 10k, half ou marathon."},
+                    "from_week": {"type": "integer", "minimum": 1},
+                    "to_week": {"type": "integer", "minimum": 1},
+                    "target_pace": {"type": "string", "description": "Allure cible de course du programme, M:SS par km (ex. 3:36)."},
+                    "target_time": {"type": "string", "description": "Temps cible sur la distance du programme, MM:SS ou H:MM:SS (ex. 35:59)."},
+                    "pace_mode": {
+                        "type": "string",
+                        "enum": ["target", "profile", "reference"],
+                        "description": "target : allures dérivées de target_pace/target_time. profile : allures du profil. reference : allures du plan source. Par défaut : target si une cible est donnée, sinon profile.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "annotations": _read_annotations(),
+        },
+        {
+            "name": "get_program_format_instructions",
+            "description": "Renvoyer la spécification du Markdown attendu par preview_program_change (marqueur de version, Première semaine, séances, étapes, répétitions, allures) avec un exemple complet valide.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": _read_annotations(),
+        },
+    ]
+
+
+def _preview_apply_program_definition() -> dict[str, Any]:
+    return {
+        "name": "preview_apply_program",
+        "description": (
+            "Prévisualiser l'application d'une partie d'un programme (semaines from_week à to_week) au plan de l'utilisateur. "
+            "Les séances à remplacer sont reprises dans l'ordre chronologique (leurs ids sont conservés), les séances en trop sont créées ou supprimées. "
+            "Renvoie une proposition au format de preview_session_changes, à valider avec apply_session_changes (ou apply_program_change)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["program_id"],
+            "properties": {
+                "program_id": {"type": "string", "description": "10k, half ou marathon."},
+                "from_week": {"type": "integer", "minimum": 1, "description": "Première semaine du programme à appliquer (défaut 1)."},
+                "to_week": {"type": "integer", "minimum": 1, "description": "Dernière semaine du programme à appliquer (défaut : dernière)."},
+                "race_date": {"type": "string", "format": "date", "description": "Date de course : la dernière semaine du programme tombe sur la semaine de course."},
+                "start_date": {"type": "string", "format": "date", "description": "Alternative à race_date : lundi de la semaine où from_week commence."},
+                "replace_session_ids": {"type": "array", "items": {"type": "integer"}, "description": "Ids des séances à remplacer."},
+                "replace_from_session_id": {"type": "integer", "description": "Début (inclus) d'une plage d'ids à remplacer."},
+                "replace_to_session_id": {"type": "integer", "description": "Fin (incluse) d'une plage d'ids à remplacer."},
+                "replace_from_date": {"type": "string", "format": "date"},
+                "replace_to_date": {"type": "string", "format": "date"},
+                "sessions_per_week": {"type": "integer", "enum": [3, 4], "description": "Défaut : réglage du profil."},
+                "target_pace": {"type": "string", "description": "Allure cible de course du programme, M:SS par km (ex. 3:36)."},
+                    "target_time": {"type": "string", "description": "Temps cible sur la distance du programme, MM:SS ou H:MM:SS (ex. 35:59)."},
+                    "pace_mode": {
+                        "type": "string",
+                        "enum": ["target", "profile", "reference"],
+                        "description": "target : allures dérivées de target_pace/target_time. profile : allures du profil. reference : allures du plan source. Par défaut : target si une cible est donnée, sinon profile.",
+                    },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _preview_annotations(),
+    }
+
+
 def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
     tools = [
         {
@@ -560,6 +675,8 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
             "annotations": _read_annotations(),
         },
     ]
+    if "plan:read" in scopes:
+        tools.extend(_program_library_tool_definitions())
     if "garmin:read" in scopes:
         tools.extend(_garmin_tool_definitions())
     if "plan:write" in scopes:
@@ -567,7 +684,7 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
             [
                 {
                     "name": "preview_session_changes",
-                    "description": "Prévisualiser des créations, modifications, déplacements ou suppressions de séances futures, sans modifier le programme.",
+                    "description": "Prévisualiser des créations, modifications, déplacements ou suppressions de séances, sans modifier le programme. Renvoie un proposal_id à valider avec apply_session_changes.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["operations"],
@@ -575,9 +692,9 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
                             "operations": {
                                 "type": "array",
                                 "minItems": 1,
-                                "maxItems": 20,
-                                "description": "Opérations create, update, move ou delete. Les séances passées, validées ou envoyées à Garmin sont protégées. Allures : target_low et target_high sont des vitesses en m/s (vitesse = 1000 / secondes par km ; 3:40/km = 4.545), avec target_low = borne lente <= target_high = borne rapide. Pour changer une allure, utiliser update avec pace_updates [{step_id, target_low, target_high}]. Une allure unique (low = high) reçoit automatiquement une marge de ±5 s/km sur la montre.",
-                                "items": {"type": "object"}
+                                "maxItems": MAX_OPERATIONS,
+                                "description": "Opérations create, update, move ou delete (champ action). Les séances validées, avec ressenti, liées à une activité ou envoyées à Garmin sont protégées ; une séance non réalisée reste modifiable même si sa date est passée. Allures : target_low et target_high sont des vitesses en m/s (vitesse = 1000 / secondes par km ; 3:40/km = 4.545), avec target_low = borne lente <= target_high = borne rapide. Pour changer une allure, utiliser update avec pace_updates [{step_id, target_low, target_high}]. Une allure unique (low = high) reçoit automatiquement une marge de ±5 s/km sur la montre. La durée et la distance estimées sont recalculées depuis les étapes.",
+                                "items": OPERATION_SCHEMA,
                             }
                         },
                         "additionalProperties": False,
@@ -598,9 +715,10 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
                     },
                     "annotations": _write_annotations(),
                 },
+                _preview_apply_program_definition(),
                 {
                     "name": "preview_program_change",
-                    "description": "Valider un fichier Markdown Mi Coach, calculer le diff et créer une proposition sans modifier le programme.",
+                    "description": "Valider un fichier Markdown Mi Coach, calculer le diff et créer une proposition sans modifier le programme. Le format est décrit par get_program_format_instructions.",
                     "annotations": _preview_annotations(),
                     "inputSchema": {
                         "type": "object",
@@ -614,7 +732,7 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
                 },
                 {
                     "name": "apply_program_change",
-                    "description": "Appliquer une proposition de programme après confirmation explicite de l'utilisateur.",
+                    "description": "Appliquer une proposition de preview_program_change ou de preview_apply_program après confirmation explicite de l'utilisateur.",
                     "annotations": _write_annotations(),
                     "inputSchema": {
                         "type": "object",
@@ -634,7 +752,7 @@ def _tool_definitions(scopes: frozenset[str]) -> list[dict[str, Any]]:
 def _required_scope(tool_name: str) -> str:
     if tool_name == "get_my_profile":
         return "profile:read"
-    if tool_name == "get_my_training_plan":
+    if tool_name in {"get_my_training_plan", "list_programs", "get_program", "get_program_format_instructions"}:
         return "plan:read"
     if tool_name == "get_my_recent_activities":
         return "activity:read"
@@ -745,6 +863,80 @@ def _call_garmin_tool(db: DBSession, user: User, name: str, arguments: dict[str,
     raise KeyError(f"Outil inconnu : {name}")
 
 
+def _find_proposal(db: DBSession, user: User, proposal_id: str, operation: str) -> MCPChangeProposal | None:
+    return db.exec(
+        select(MCPChangeProposal)
+        .where(MCPChangeProposal.proposal_id == proposal_id)
+        .where(MCPChangeProposal.user_id == user.id)
+        .where(MCPChangeProposal.operation == operation)
+    ).first()
+
+
+def _store_session_proposal(db: DBSession, user: User, plan, *, summary: dict[str, Any] | None = None) -> dict[str, Any]:
+    proposal_id = _new_identifier("prop_")
+    expires_at = _utc_now() + _PROPOSAL_TTL
+    preview: dict[str, Any] = {"proposal_id": proposal_id, "expires_at": expires_at}
+    if summary is not None:
+        preview["program"] = summary
+    preview.update(plan.preview)
+    preview["warning"] = (
+        "Seules les séances non validées, sans ressenti, sans activité liée et non envoyées à Garmin peuvent être "
+        "modifiées ou supprimées. Valide avec apply_session_changes (proposal_id, confirm=true)."
+    )
+    db.add(
+        MCPChangeProposal(
+            proposal_id=proposal_id,
+            user_id=user.id,
+            operation="session_changes",
+            payload_json=json.dumps(
+                {"operations": plan.operations, "max_operations": max(MAX_OPERATIONS, len(plan.operations))},
+                ensure_ascii=False,
+                default=str,
+            ),
+            preview_json=json.dumps(preview, ensure_ascii=False, default=str),
+            current_fingerprint=_fingerprint_plan(db, user.id),
+            expires_at=expires_at,
+        )
+    )
+    db.commit()
+    return preview
+
+
+def _apply_session_proposal(db: DBSession, user: User, arguments: dict[str, Any]) -> dict[str, Any]:
+    proposal_id = arguments.get("proposal_id")
+    if not isinstance(proposal_id, str):
+        raise ValueError("proposal_id est obligatoire")
+    if arguments.get("confirm") is not True:
+        raise ValueError("confirm=true est obligatoire pour appliquer une proposition")
+    proposal = _find_proposal(db, user, proposal_id, "session_changes")
+    if proposal is None:
+        raise ValueError("Proposition inconnue ou non accessible")
+    now = _utc_now()
+    if proposal.applied_at is not None:
+        raise ValueError("Cette proposition a déjà été appliquée")
+    if _as_utc(proposal.expires_at) <= now:
+        raise ValueError("Cette proposition a expiré. Crée un nouvel aperçu")
+    if proposal.current_fingerprint != _fingerprint_plan(db, user.id):
+        raise ValueError("Le programme a changé depuis l'aperçu. Crée une nouvelle proposition")
+    payload = json.loads(proposal.payload_json)
+    max_operations = int(payload.get("max_operations") or MAX_OPERATIONS)
+    try:
+        plan = build_change_plan(db, user, payload["operations"], max_operations=min(max_operations, MAX_PROGRAM_OPERATIONS))
+        created = apply_change_plan(db, user, plan)
+    except SessionChangeError as exc:
+        db.rollback()
+        raise ValueError(str(exc)) from exc
+    proposal.applied_at = now
+    db.add(proposal)
+    db.commit()
+    return {
+        "applied": True,
+        "proposal_id": proposal_id,
+        "operations": len(plan.operations),
+        "created_sessions": created,
+    }
+
+
 def _call_tool(
     db: DBSession,
     user: User,
@@ -820,61 +1012,41 @@ def _call_tool(
             }
         )
 
+    if name == "list_programs":
+        return _tool_text({"programs": list_programs()})
+
+    if name == "get_program":
+        try:
+            program = get_program(
+                resolve_program_id(arguments.get("program_id")),
+                from_week=arguments.get("from_week"),
+                to_week=arguments.get("to_week"),
+                target_pace=arguments.get("target_pace"),
+                target_time=arguments.get("target_time"),
+                pace_mode=arguments.get("pace_mode"),
+                profile=_profile_for_user(db, user.id),
+            )
+        except ProgramLibraryError as exc:
+            raise ValueError(str(exc)) from exc
+        return _tool_text(program)
+
+    if name == "get_program_format_instructions":
+        return _tool_text(format_instructions())
+
     if name == "preview_session_changes":
         plan = build_change_plan(db, user, arguments.get("operations"))
-        proposal_id = _new_identifier("prop_")
-        expires_at = _utc_now() + _PROPOSAL_TTL
-        preview = {
-            "proposal_id": proposal_id,
-            "expires_at": expires_at,
-            **plan.preview,
-            "warning": "Les suppressions et modifications sont limitées aux séances futures non validées et non envoyées à Garmin.",
-        }
-        db.add(
-            MCPChangeProposal(
-                proposal_id=proposal_id,
-                user_id=user.id,
-                operation="session_changes",
-                payload_json=json.dumps({"operations": plan.operations}, ensure_ascii=False, default=str),
-                preview_json=json.dumps(preview, ensure_ascii=False, default=str),
-                current_fingerprint=_fingerprint_plan(db, user.id),
-                expires_at=expires_at,
-            )
-        )
-        db.commit()
-        return _tool_text(preview)
+        return _tool_text(_store_session_proposal(db, user, plan))
+
+    if name == "preview_apply_program":
+        try:
+            operations, summary = build_program_operations(db, user, _profile_for_user(db, user.id), arguments)
+            plan = build_change_plan(db, user, operations, max_operations=MAX_PROGRAM_OPERATIONS)
+        except (ProgramLibraryError, SessionChangeError) as exc:
+            raise ValueError(str(exc)) from exc
+        return _tool_text(_store_session_proposal(db, user, plan, summary=summary))
 
     if name == "apply_session_changes":
-        proposal_id = arguments.get("proposal_id")
-        if not isinstance(proposal_id, str):
-            raise ValueError("proposal_id est obligatoire")
-        if arguments.get("confirm") is not True:
-            raise ValueError("confirm=true est obligatoire pour appliquer une proposition")
-        proposal = db.exec(
-            select(MCPChangeProposal)
-            .where(MCPChangeProposal.proposal_id == proposal_id)
-            .where(MCPChangeProposal.user_id == user.id)
-            .where(MCPChangeProposal.operation == "session_changes")
-        ).first()
-        if proposal is None:
-            raise ValueError("Proposition inconnue ou non accessible")
-        now = _utc_now()
-        if proposal.applied_at is not None:
-            raise ValueError("Cette proposition a déjà été appliquée")
-        if proposal.expires_at <= now:
-            raise ValueError("Cette proposition a expiré. Crée un nouvel aperçu")
-        if proposal.current_fingerprint != _fingerprint_plan(db, user.id):
-            raise ValueError("Le programme a changé depuis l'aperçu. Crée une nouvelle proposition")
-        payload = json.loads(proposal.payload_json)
-        try:
-            plan = build_change_plan(db, user, payload["operations"])
-            created = apply_change_plan(db, user, plan)
-        except SessionChangeError as exc:
-            raise ValueError(str(exc)) from exc
-        proposal.applied_at = now
-        db.add(proposal)
-        db.commit()
-        return _tool_text({"applied": True, "proposal_id": proposal_id, "created_sessions": created})
+        return _tool_text(_apply_session_proposal(db, user, arguments))
 
     if name == "preview_program_change":
         markdown = arguments.get("markdown")
@@ -937,6 +1109,10 @@ def _call_tool(
             raise ValueError("proposal_id est obligatoire")
         if arguments.get("confirm") is not True:
             raise ValueError("confirm=true est obligatoire pour appliquer une proposition")
+        if _find_proposal(db, user, proposal_id, "session_changes") is not None:
+            # Proposition issue de preview_apply_program : même circuit que
+            # apply_session_changes.
+            return _tool_text(_apply_session_proposal(db, user, arguments))
         proposal = db.exec(
             select(MCPChangeProposal)
             .where(MCPChangeProposal.proposal_id == proposal_id)
@@ -948,7 +1124,7 @@ def _call_tool(
         now = _utc_now()
         if proposal.applied_at is not None:
             raise ValueError("Cette proposition a déjà été appliquée")
-        if proposal.expires_at <= now:
+        if _as_utc(proposal.expires_at) <= now:
             raise ValueError("Cette proposition a expiré. Crée un nouvel aperçu")
         if proposal.current_fingerprint != _fingerprint_plan(db, user.id):
             raise ValueError("Le programme a changé depuis l'aperçu. Crée une nouvelle proposition")
@@ -991,7 +1167,7 @@ async def mcp_endpoint(request: Request, db: DBSession = Depends(get_session)):
         return JSONResponse({"error": "Origin not allowed"}, status_code=403, headers=_mcp_headers())
     auth = _token_from_request(request, db)
     if auth is None:
-        return _unauthorized()
+        return _unauthorized(request, invalid=bool(request.headers.get("authorization")))
     try:
         payload = await request.json()
     except Exception:
@@ -1006,7 +1182,7 @@ async def mcp_endpoint(request: Request, db: DBSession = Depends(get_session)):
         return _rpc_error(request_id, -32600, "Requête JSON-RPC invalide")
     user = db.get(User, auth.user_id)
     if user is None:
-        return _unauthorized()
+        return _unauthorized(request, invalid=True)
 
     if method == "initialize":
         return _rpc_result(
@@ -1032,9 +1208,11 @@ async def mcp_endpoint(request: Request, db: DBSession = Depends(get_session)):
         try:
             return _rpc_result(request_id, _call_tool(db, user, auth, name, arguments))
         except PermissionError as exc:
-            return _rpc_error(request_id, -32003, str(exc))
-        except (KeyError, TypeError, ValueError, ProgramImportError) as exc:
-            return _rpc_error(request_id, -32602, str(exc))
+            # Scope manquant sur un jeton valide : message explicite, sans 401.
+            return _rpc_result(request_id, _tool_error(f"{exc}. Reconnecte Mi Coach en accordant ce droit."))
+        except (KeyError, TypeError, ValueError, ProgramImportError, SessionChangeError, ProgramLibraryError) as exc:
+            db.rollback()
+            return _rpc_result(request_id, _tool_error(str(exc)))
 
     return _rpc_error(request_id, -32601, f"Méthode MCP non supportée : {method}")
 
@@ -1052,7 +1230,8 @@ def _oauth_metadata(request: Request) -> dict[str, Any]:
         "token_endpoint": f"{base}/oauth/token",
         "registration_endpoint": f"{base}/oauth/register",
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": sorted(MCP_SCOPES),
     }
@@ -1106,7 +1285,7 @@ async def oauth_register(request: Request, db: DBSession = Depends(get_session))
         "client_name": client_name,
         "redirect_uris": json.loads(client.redirect_uris_json),
         "token_endpoint_auth_method": "none",
-        "grant_types": ["authorization_code"],
+        "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
     }
 
@@ -1133,7 +1312,7 @@ def _authorization_params(request: Request, db: DBSession) -> tuple[MCPClient, d
     resource = query.get("resource")
     if resource and resource.rstrip("/") != f"{_base_url(request)}/mcp":
         raise HTTPException(400, "resource OAuth invalide")
-    requested = set((query.get("scope") or "").split())
+    requested = set((query.get("scope") or "").split()) - _IGNORED_SCOPES
     if not requested:
         requested = set(MCP_READ_SCOPES)
     if not requested.issubset(MCP_SCOPES):
@@ -1214,7 +1393,8 @@ async def oauth_authorize_decision(
         raise HTTPException(400, "redirect_uri non enregistré")
     if code_challenge_method != "S256":
         raise HTTPException(400, "PKCE S256 obligatoire")
-    requested_scopes = set(scope.split())
+    requested_scopes = set(scope.split()) - _IGNORED_SCOPES
+    scope = " ".join(sorted(requested_scopes))
     if not requested_scopes or not requested_scopes.issubset(MCP_SCOPES):
         raise HTTPException(400, "Scope OAuth inconnu")
     if decision != "approve":
@@ -1236,50 +1416,111 @@ async def oauth_authorize_decision(
     return _oauth_redirect(redirect_uri, code=raw_code, state=state)
 
 
+def _oauth_error(error: str, description: str, status_code: int = 400) -> JSONResponse:
+    """Erreur OAuth au format RFC 6749 (error + error_description)."""
+    return JSONResponse(
+        {"error": error, "error_description": description},
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _issue_tokens(db: DBSession, user_id: int, client_id: str, scope: str, now: datetime) -> dict[str, Any]:
+    raw_access_token = _new_token()
+    raw_refresh_token = "mcpr_" + secrets.token_urlsafe(32)
+    db.add(
+        MCPToken(
+            user_id=user_id,
+            token_hash=_hash_token(raw_access_token),
+            token_prefix=raw_access_token[:12],
+            label=f"OAuth · {client_id[:24]}",
+            scope=scope,
+            client_id=client_id,
+            expires_at=now + _ACCESS_TOKEN_TTL,
+        )
+    )
+    db.add(
+        MCPRefreshToken(
+            user_id=user_id,
+            client_id=client_id,
+            token_hash=_hash_token(raw_refresh_token),
+            scope=scope,
+            expires_at=now + _REFRESH_TOKEN_TTL,
+        )
+    )
+    # Ménage : les jetons d'accès expirés de ce client ne servent plus.
+    for expired in db.exec(
+        select(MCPToken)
+        .where(MCPToken.user_id == user_id)
+        .where(MCPToken.client_id == client_id)
+        .where(MCPToken.expires_at.is_not(None))
+        .where(MCPToken.expires_at < now)
+    ).all():
+        db.delete(expired)
+    db.commit()
+    return {
+        "access_token": raw_access_token,
+        "token_type": "Bearer",
+        "expires_in": int(_ACCESS_TOKEN_TTL.total_seconds()),
+        "refresh_token": raw_refresh_token,
+        "scope": scope,
+    }
+
+
 @router.post("/oauth/token")
 async def oauth_token(
     grant_type: str = Form(...),
-    code: str = Form(...),
-    client_id: str = Form(...),
-    redirect_uri: str = Form(...),
-    code_verifier: str = Form(...),
+    code: str | None = Form(None),
+    client_id: str | None = Form(None),
+    redirect_uri: str | None = Form(None),
+    code_verifier: str | None = Form(None),
+    refresh_token: str | None = Form(None),
+    scope: str | None = Form(None),
     db: DBSession = Depends(get_session),
 ):
+    now = _utc_now()
+    if grant_type == "refresh_token":
+        if not refresh_token:
+            return _oauth_error("invalid_request", "refresh_token manquant")
+        record = db.exec(
+            select(MCPRefreshToken).where(MCPRefreshToken.token_hash == _hash_token(refresh_token))
+        ).first()
+        if (
+            record is None
+            or record.revoked_at is not None
+            or _as_utc(record.expires_at) <= now
+            or (client_id and client_id != record.client_id)
+            or (record.rotated_at is not None and now - _as_utc(record.rotated_at) > _REFRESH_REUSE_GRACE)
+        ):
+            return _oauth_error("invalid_grant", "refresh_token invalide, expiré ou révoqué")
+        granted = set(record.scope.split())
+        requested = set((scope or "").split()) - _IGNORED_SCOPES
+        if requested and not requested.issubset(granted):
+            return _oauth_error("invalid_scope", "Le renouvellement ne peut pas élargir les droits")
+        if record.rotated_at is None:
+            record.rotated_at = now
+            db.add(record)
+        return _issue_tokens(db, record.user_id, record.client_id, " ".join(sorted(requested or granted)), now)
+
     if grant_type != "authorization_code":
-        raise HTTPException(400, "grant_type non supporté")
+        return _oauth_error("unsupported_grant_type", "grant_type non supporté")
+    if not (code and client_id and redirect_uri and code_verifier):
+        return _oauth_error("invalid_request", "code, client_id, redirect_uri et code_verifier sont obligatoires")
     auth_code = db.exec(
         select(MCPAuthorizationCode)
         .where(MCPAuthorizationCode.code_hash == _hash_token(code))
         .where(MCPAuthorizationCode.client_id == client_id)
         .where(MCPAuthorizationCode.redirect_uri == redirect_uri)
     ).first()
-    now = _utc_now()
-    if auth_code is None or auth_code.consumed_at is not None or auth_code.expires_at <= now:
-        raise HTTPException(400, "code OAuth invalide ou expiré")
+    if auth_code is None or auth_code.consumed_at is not None or _as_utc(auth_code.expires_at) <= now:
+        return _oauth_error("invalid_grant", "code OAuth invalide ou expiré")
     digest = hashlib.sha256(code_verifier.encode("utf-8")).digest()
     expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
     if not secrets.compare_digest(expected, auth_code.code_challenge):
-        raise HTTPException(400, "PKCE invalide")
+        return _oauth_error("invalid_grant", "PKCE invalide")
     auth_code.consumed_at = now
-    raw_access_token = _new_token()
-    token = MCPToken(
-        user_id=auth_code.user_id,
-        token_hash=_hash_token(raw_access_token),
-        token_prefix=raw_access_token[:12],
-        label=f"OAuth · {client_id[:24]}",
-        scope=auth_code.scope,
-        client_id=client_id,
-        expires_at=now + _ACCESS_TOKEN_TTL,
-    )
     db.add(auth_code)
-    db.add(token)
-    db.commit()
-    return {
-        "access_token": raw_access_token,
-        "token_type": "Bearer",
-        "expires_in": int(_ACCESS_TOKEN_TTL.total_seconds()),
-        "scope": auth_code.scope,
-    }
+    return _issue_tokens(db, auth_code.user_id, client_id, auth_code.scope, now)
 
 
 # ---------------------------------------------------------------------------
@@ -1357,7 +1598,26 @@ async def revoke_mcp_token(
 ):
     token = db.get(MCPToken, token_id)
     if token is not None and token.user_id == user.id and token.revoked_at is None:
-        token.revoked_at = _utc_now()
+        now = _utc_now()
+        token.revoked_at = now
         db.add(token)
+        if token.client_id:
+            # Sinon le client pourrait renouveler son accès après révocation.
+            for refresh in db.exec(
+                select(MCPRefreshToken)
+                .where(MCPRefreshToken.user_id == user.id)
+                .where(MCPRefreshToken.client_id == token.client_id)
+                .where(MCPRefreshToken.revoked_at.is_(None))
+            ).all():
+                refresh.revoked_at = now
+                db.add(refresh)
+            for other in db.exec(
+                select(MCPToken)
+                .where(MCPToken.user_id == user.id)
+                .where(MCPToken.client_id == token.client_id)
+                .where(MCPToken.revoked_at.is_(None))
+            ).all():
+                other.revoked_at = now
+                db.add(other)
         db.commit()
     return RedirectResponse(url="/settings/mcp?revoked=1", status_code=303)
